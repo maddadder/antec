@@ -1,0 +1,13 @@
+acme:
+  email: ""
+
+route53:
+  accessKeyID: ""
+  region: us-west-2
+  secretName: route53-secret
+  secretKey: secret-access-key
+
+gcloud:
+  project: ""
+  secretName: clouddns-dns01-solver-svc-acct
+  secretKey: key.json

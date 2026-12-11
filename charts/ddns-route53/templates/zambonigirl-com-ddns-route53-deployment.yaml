@@ -1,10 +1,6 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  annotations:
-    kompose.cmd: kompose convert -f docker-compose.yaml
-    kompose.version: 1.24.0 (4a2a0458)
-  creationTimestamp: null
   labels:
     io.kompose.service: zambonigirl-com-ddns-route53
   name: zambonigirl-com-ddns-route53
@@ -13,18 +9,20 @@ spec:
   selector:
     matchLabels:
       io.kompose.service: zambonigirl-com-ddns-route53
-  strategy: {}
   template:
     metadata:
-      annotations:
-        kompose.cmd: kompose convert -f docker-compose.yaml
-        kompose.version: 1.24.0 (4a2a0458)
-      creationTimestamp: null
       labels:
         io.kompose.service: zambonigirl-com-ddns-route53
     spec:
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
-        - env:
+        - name: zambonigirl-com-ddns-route53
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
             - name: DDNSR53_CREDENTIALS_ACCESSKEYID
               valueFrom:
                 secretKeyRef:
@@ -36,19 +34,15 @@ spec:
                   key: Route53SecretAccessKey
                   name: {{ .Release.Name }}-auth
             - name: DDNSR53_ROUTE53_HOSTEDZONEID
-              value: Z00982152R6JWYT6DR9H0
-            - name: DDNSR53_ROUTE53_RECORDSSET_0_NAME
-              value: zambonigirl.com.
-            - name: DDNSR53_ROUTE53_RECORDSSET_0_TTL
-              value: "300"
-            - name: DDNSR53_ROUTE53_RECORDSSET_0_TYPE
-              value: A
-            - name: DDNSR53_ROUTE53_RECORDSSET_1_NAME
-              value: '*.zambonigirl.com.'
-            - name: DDNSR53_ROUTE53_RECORDSSET_1_TTL
-              value: "300"
-            - name: DDNSR53_ROUTE53_RECORDSSET_1_TYPE
-              value: A
+              value: {{ required "route53.hostedZoneId is required" .Values.route53.hostedZoneId | quote }}
+            {{- range $idx, $rec := .Values.route53.recordsSet }}
+            - name: DDNSR53_ROUTE53_RECORDSSET_{{ $idx }}_NAME
+              value: {{ $rec.name | quote }}
+            - name: DDNSR53_ROUTE53_RECORDSSET_{{ $idx }}_TTL
+              value: {{ $rec.ttl | default "300" | quote }}
+            - name: DDNSR53_ROUTE53_RECORDSSET_{{ $idx }}_TYPE
+              value: {{ $rec.type | default "A" | quote }}
+            {{- end }}
             - name: LOG_JSON
               value: "false"
             - name: LOG_LEVEL
@@ -56,10 +50,7 @@ spec:
             - name: SCHEDULE
               value: '0 12 * * *'
             - name: TZ
-              value: Europe/Paris
-          image: docker.io/crazymax/ddns-route53:latest
-          name: zambonigirl-com-ddns-route53
+              value: UTC
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       restartPolicy: Always
-status: {}

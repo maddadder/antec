@@ -1,0 +1,50 @@
+replicaCount: 1
+
+image:
+  repository: public.ecr.aws/nginx/nginx
+  tag: "1.27.3-alpine"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: true
+  className: nginx
+  host: stream.dankapps.app
+  tlsSecretName: dankapps-app-gcloud-dns-tls
+
+ingest:
+  # Provide via --set-string ingest.token=... or an existingSecretName
+  token: ""
+  existingSecretName: ""
+  existingSecretKey: token
+  maxBodySize: "16m"
+  maxKeepSegments: 24
+
+hlsStorage:
+  sizeLimit: 256Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 101
+  runAsGroup: 101
+  fsGroup: 101
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 250m
+    memory: 256Mi

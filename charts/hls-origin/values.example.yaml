@@ -1,0 +1,16 @@
+# Copy to values.local.yaml (gitignored) and supply either:
+#   1. ingest.existingSecretName (recommended; pre-created via kubectl create secret), OR
+#   2. ingest.token (or pass via --set-string ingest.token="$INGEST_TOKEN")
+
+ingress:
+  enabled: true
+  className: nginx
+  host: stream.dankapps.app
+  tlsSecretName: dankapps-app-gcloud-dns-tls
+
+ingest:
+  existingSecretName: "hls-origin-ingest-auth"
+  existingSecretKey: "token"
+  token: ""
+  maxBodySize: "16m"
+  maxKeepSegments: 24

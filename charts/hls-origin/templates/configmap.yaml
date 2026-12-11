@@ -1,0 +1,136 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "hls-origin.fullname" . }}-nginx-conf
+  labels:
+    {{- include "hls-origin.labels" . | nindent 4 }}
+data:
+  nginx.conf.template: |
+    worker_processes auto;
+    pid /tmp/nginx.pid;
+
+    events {
+        worker_connections 1024;
+    }
+
+    http {
+        server_tokens off;
+        include /etc/nginx/mime.types;
+        default_type application/octet-stream;
+
+        client_body_temp_path /tmp/client_temp;
+        proxy_temp_path /tmp/proxy_temp;
+        fastcgi_temp_path /tmp/fastcgi_temp;
+        uwsgi_temp_path /tmp/uwsgi_temp;
+        scgi_temp_path /tmp/scgi_temp;
+
+        sendfile on;
+        tcp_nopush on;
+        tcp_nodelay on;
+        keepalive_timeout 65;
+        client_max_body_size {{ .Values.ingest.maxBodySize }};
+
+        map $http_authorization $ingest_authorized {
+            default 0;
+            "Bearer __INGEST_TOKEN__" 1;
+        }
+
+        server {
+            listen 8080;
+            listen [::]:8080;
+
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+            location = /healthz {
+                access_log off;
+                return 200 "ok\n";
+            }
+
+            # Reject hidden files and atomic temp uploads from public reads
+            location ~ /\. {
+                return 404;
+            }
+            location ~ \.tmp$ {
+                return 404;
+            }
+
+            # Public HLS playlist (no-cache + CORS for Amethyst)
+            location = /index.m3u8 {
+                root /srv/hls;
+                if ($request_method = OPTIONS) {
+                    add_header Access-Control-Allow-Origin "*" always;
+                    add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
+                    add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type" always;
+                    add_header Access-Control-Expose-Headers "Content-Length, Content-Range" always;
+                    add_header Content-Length 0;
+                    return 204;
+                }
+                limit_except GET HEAD OPTIONS {
+                    deny all;
+                }
+                types {
+                    application/vnd.apple.mpegurl m3u8;
+                }
+                add_header Access-Control-Allow-Origin "*" always;
+                add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
+                add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type" always;
+                add_header Access-Control-Expose-Headers "Content-Length, Content-Range" always;
+                add_header Cache-Control "no-cache, no-store, must-revalidate" always;
+            }
+
+            # Public HLS MPEG-TS segments (immutable short cache + CORS)
+            location ~ ^/seg_[0-9]+\.ts$ {
+                root /srv/hls;
+                if ($request_method = OPTIONS) {
+                    add_header Access-Control-Allow-Origin "*" always;
+                    add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
+                    add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type" always;
+                    add_header Access-Control-Expose-Headers "Content-Length, Content-Range" always;
+                    add_header Content-Length 0;
+                    return 204;
+                }
+                limit_except GET HEAD OPTIONS {
+                    deny all;
+                }
+                types {
+                    video/mp2t ts;
+                }
+                add_header Access-Control-Allow-Origin "*" always;
+                add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
+                add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type" always;
+                add_header Access-Control-Expose-Headers "Content-Length, Content-Range" always;
+                add_header Cache-Control "public, max-age=60" always;
+            }
+
+            # Authenticated bandwidth probe endpoint for BandwidthProbe
+            location = /ingest/_probe {
+                if ($ingest_authorized = 0) {
+                    return 401;
+                }
+                limit_except PUT POST {
+                    deny all;
+                }
+                return 204;
+            }
+
+            # Authenticated outbound-only HLS push endpoint from Mixxx PC
+            location ~ ^/ingest/(index\.m3u8|seg_[0-9]+\.ts)$ {
+                if ($ingest_authorized = 0) {
+                    return 401;
+                }
+                limit_except PUT DELETE {
+                    deny all;
+                }
+                alias /srv/hls/$1;
+                client_body_temp_path /srv/hls/.tmp;
+                dav_methods PUT DELETE;
+                dav_access user:rw group:r all:r;
+                create_full_put_path off;
+            }
+
+            location / {
+                return 404;
+            }
+        }
+    }

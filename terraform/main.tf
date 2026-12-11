@@ -28,7 +28,7 @@ resource "azurerm_subnet" "homelabrg-subnet" {
       name = "Microsoft.ContainerInstance/containerGroups"
     }
   }
-  
+
 }
 
 
@@ -37,12 +37,14 @@ resource "azurerm_public_ip" "homelabrg" {
   location            = azurerm_resource_group.homelabrg.location
   resource_group_name = azurerm_resource_group.homelabrg.name
   allocation_method   = "Static"
+  sku                 = "Standard"
 }
 
 resource "azurerm_lb" "homelabrg" {
   name                = "${var.app_name}-LoadBalancer"
   location            = azurerm_resource_group.homelabrg.location
   resource_group_name = azurerm_resource_group.homelabrg.name
+  sku                 = "Standard"
 
   frontend_ip_configuration {
     name                 = "${var.app_name}-FrontendIpConfig"
@@ -52,12 +54,22 @@ resource "azurerm_lb" "homelabrg" {
 
 
 resource "azurerm_lb_probe" "http_probe" {
-  name                            = "${var.app_name}-HealthProbe"
-  loadbalancer_id                 = azurerm_lb.homelabrg.id
-  protocol                        = "Tcp"
-  port                            = 80
-  interval_in_seconds             = 5
-  number_of_probes                = 2
+  name                = "${var.app_name}-HttpProbe"
+  loadbalancer_id     = azurerm_lb.homelabrg.id
+  protocol            = "Http"
+  port                = 80
+  request_path        = "/healthz"
+  interval_in_seconds = 5
+  number_of_probes    = 2
+}
+
+resource "azurerm_lb_probe" "https_probe" {
+  name                = "${var.app_name}-HttpsProbe"
+  loadbalancer_id     = azurerm_lb.homelabrg.id
+  protocol            = "Tcp"
+  port                = 443
+  interval_in_seconds = 5
+  number_of_probes    = 2
 }
 
 
@@ -71,6 +83,7 @@ resource "azurerm_lb_rule" "homelabrg-http" {
   frontend_port                  = 80
   backend_port                   = 80
   idle_timeout_in_minutes        = 4
+  disable_outbound_snat          = true
 }
 
 resource "azurerm_lb_rule" "homelabrg-https" {
@@ -78,11 +91,12 @@ resource "azurerm_lb_rule" "homelabrg-https" {
   loadbalancer_id                = azurerm_lb.homelabrg.id
   frontend_ip_configuration_name = azurerm_lb.homelabrg.frontend_ip_configuration[0].name
   backend_address_pool_ids       = [azurerm_lb_backend_address_pool.homelabrg.id]
-  probe_id                       = azurerm_lb_probe.http_probe.id
+  probe_id                       = azurerm_lb_probe.https_probe.id
   protocol                       = "Tcp"
   frontend_port                  = 443
   backend_port                   = 443
   idle_timeout_in_minutes        = 4
+  disable_outbound_snat          = true
 }
 
 resource "azurerm_subnet" "homelabrg-subnet-non-delegated" {
@@ -105,16 +119,16 @@ resource "azurerm_network_interface" "homelabrg_non_delegated" {
 }
 
 resource "azurerm_lb_backend_address_pool" "homelabrg" {
-  name                = "homelabrg-backend-pool"
-  loadbalancer_id     = azurerm_lb.homelabrg.id
+  name            = "homelabrg-backend-pool"
+  loadbalancer_id = azurerm_lb.homelabrg.id
 
 }
 
 resource "azurerm_lb_backend_address_pool_address" "homelabrg_ip_one" {
-  name                                = "homelabrg-ip-one"
-  backend_address_pool_id             = azurerm_lb_backend_address_pool.homelabrg.id
-  virtual_network_id                  = azurerm_virtual_network.homelabrg-vnet.id
-  ip_address                          = azurerm_container_group.homelab_container_group.ip_address
+  name                    = "homelabrg-ip-one"
+  backend_address_pool_id = azurerm_lb_backend_address_pool.homelabrg.id
+  virtual_network_id      = azurerm_virtual_network.homelabrg-vnet.id
+  ip_address              = azurerm_container_group.homelab_container_group.ip_address
   #ip_address                         = azurerm_network_interface.homelabrg_non_delegated.ip_configuration[0].private_ip_address
   #backend_address_ip_configuration_id = azurerm_lb.homelabrg.frontend_ip_configuration[0].id
 }
@@ -133,8 +147,8 @@ resource "azurerm_network_security_group" "homelab_nsg" {
     protocol                   = "Tcp"
     source_port_range          = "*"
     destination_port_range     = "80"
-    source_address_prefix      = "*"
-    destination_address_prefix = "*"
+    source_address_prefixes    = var.allowed_http_cidrs
+    destination_address_prefix = "10.10.0.0/24"
   }
 
   security_rule {
@@ -145,19 +159,101 @@ resource "azurerm_network_security_group" "homelab_nsg" {
     protocol                   = "Tcp"
     source_port_range          = "*"
     destination_port_range     = "443"
+    source_address_prefixes    = var.allowed_http_cidrs
+    destination_address_prefix = "10.10.0.0/24"
+  }
+
+  security_rule {
+    name                       = "Allow-AzureLoadBalancer-Inbound"
+    priority                   = 120
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_ranges    = ["80", "443"]
+    source_address_prefix      = "AzureLoadBalancer"
+    destination_address_prefix = "10.10.0.0/24"
+  }
+
+  security_rule {
+    name                       = "Deny-All-Inbound"
+    priority                   = 4096
+    direction                  = "Inbound"
+    access                     = "Deny"
+    protocol                   = "*"
+    source_port_range          = "*"
+    destination_port_range     = "*"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+
+  security_rule {
+    name                         = "Allow-HTTPS-Egress"
+    priority                     = 100
+    direction                    = "Outbound"
+    access                       = "Allow"
+    protocol                     = "Tcp"
+    source_port_range            = "*"
+    destination_port_range       = tostring(var.origin_port)
+    source_address_prefix        = "10.10.0.0/24"
+    destination_address_prefixes = var.allowed_egress_cidrs
+  }
+
+  security_rule {
+    name                       = "Allow-DNS-UDP-Egress"
+    priority                   = 110
+    direction                  = "Outbound"
+    access                     = "Allow"
+    protocol                   = "Udp"
+    source_port_range          = "*"
+    destination_port_range     = "53"
+    source_address_prefix      = "10.10.0.0/24"
+    destination_address_prefix = "168.63.129.16"
+  }
+
+  security_rule {
+    name                       = "Allow-DNS-TCP-Egress"
+    priority                   = 111
+    direction                  = "Outbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "53"
+    source_address_prefix      = "10.10.0.0/24"
+    destination_address_prefix = "168.63.129.16"
+  }
+
+  security_rule {
+    name                       = "Deny-All-Outbound"
+    priority                   = 4096
+    direction                  = "Outbound"
+    access                     = "Deny"
+    protocol                   = "*"
+    source_port_range          = "*"
+    destination_port_range     = "*"
     source_address_prefix      = "*"
     destination_address_prefix = "*"
   }
 }
 
+resource "azurerm_subnet_network_security_group_association" "homelabrg_delegated" {
+  subnet_id                 = azurerm_subnet.homelabrg-subnet.id
+  network_security_group_id = azurerm_network_security_group.homelab_nsg.id
+}
+
+resource "azurerm_subnet_network_security_group_association" "homelabrg_non_delegated" {
+  subnet_id                 = azurerm_subnet.homelabrg-subnet-non-delegated.id
+  network_security_group_id = azurerm_network_security_group.homelab_nsg.id
+}
+
 
 locals {
   container_config = {
-    name    = "${var.app_name}-containergroup"
-    image   = "public.ecr.aws/nginx/nginx:latest"
-    cpu     = "0.5"
-    memory  = "1.5"
-    ports    = [80, 443]
+    name   = "${var.app_name}-containergroup"
+    image  = var.nginx_image
+    cpu    = "0.5"
+    memory = "1.5"
+    ports  = [80, 443]
   }
 }
 
@@ -166,6 +262,7 @@ resource "azurerm_container_group" "homelab_container_group" {
   location            = azurerm_resource_group.homelabrg.location
   resource_group_name = azurerm_resource_group.homelabrg.name
   os_type             = "Linux"
+  restart_policy      = "Always"
 
   container {
     name   = local.container_config.name
@@ -177,50 +274,68 @@ resource "azurerm_container_group" "homelab_container_group" {
       for_each = local.container_config.ports
 
       content {
-        port = ports.value
+        port     = ports.value
+        protocol = "TCP"
       }
     }
-    
-    environment_variables = {
-      YOUR_HOME_SERVER_PUBLIC_IP = "0.0.0.0"  # Placeholder value
-    }
 
-    // Generate NGINX configuration on startup
+    # Generate hardened NGINX redirect/health configuration on startup
+    # without embedding any home-server hostname, IP, or port.
     commands = [
       "/bin/sh",
       "-c",
-      <<EOT
-      echo 'worker_processes auto;
+      <<-EOT
+      cat <<'EOF' > /etc/nginx/nginx.conf
+      worker_processes auto;
 
       events {
           worker_connections 1024;
       }
 
       http {
+          server_tokens off;
           include /etc/nginx/mime.types;
           default_type application/octet-stream;
 
           server {
               listen 80;
-              return 301 https://$host$request_uri;
+              location = /healthz {
+                  access_log off;
+                  return 200 "ok\n";
+              }
+              location / {
+                  return 301 https://$host$request_uri;
+              }
           }
       }
+      EOF
+      ${var.origin_host != "" ? <<-STREAM_CONF
+      cat <<'EOF' >> /etc/nginx/nginx.conf
 
       stream {
+          resolver 168.63.129.16 valid=30s ipv6=off;
+          resolver_timeout 5s;
+          map "" $origin_upstream {
+              default "${var.origin_host}:${var.origin_port}";
+          }
           server {
               listen 443;
-              proxy_pass zambonigirl.com:27470; 
+              proxy_pass $origin_upstream;
+              proxy_connect_timeout 5s;
+              proxy_timeout 300s;
           }
-      }' > /etc/nginx/nginx.conf
+      }
+      EOF
+      STREAM_CONF
+    : ""}
 
-      # Start NGINX
-      nginx -g 'daemon off;'
+      exec nginx -g 'daemon off;'
       EOT
-    ]
-  }
+  ]
+}
 
-  subnet_ids          = [azurerm_subnet.homelabrg-subnet.id]
-  ip_address_type     = "Private"
+subnet_ids      = [azurerm_subnet.homelabrg-subnet.id]
+ip_address_type = "Private"
 
 }
 

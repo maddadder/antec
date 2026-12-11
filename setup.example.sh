@@ -1,32 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
 
-kubectl create secret generic -n cert-manager route53-secret --from-literal=secret-access-key="YOUR_KEY_FROM_AWS"
+# Verify ingress namespace label required by workload NetworkPolicies (K8s >= 1.21 sets this automatically)
+# kubectl get ns ingress ingress-nginx --show-labels
+# kubectl label namespace ingress kubernetes.io/metadata.name=ingress --overwrite
 
-#https://cert-manager.io/v1.15-docs/configuration/acme/dns01/google/
-#gcloud auth login
-#gcloud config set project "probable-summer-476315-q1"
-#gcloud iam service-accounts create dns01-solver --display-name "dns01-solver"
-#export PROJECT_ID=probable-summer-476315-q1
-#gcloud projects add-iam-policy-binding $PROJECT_ID \
-#   --member serviceAccount:dns01-solver@$PROJECT_ID.iam.gserviceaccount.com \
-#   --role roles/dns.admin
-#gcloud iam service-accounts keys create key.json \
-#   --iam-account dns01-solver@$PROJECT_ID.iam.gserviceaccount.com
-kubectl create secret generic clouddns-dns01-solver-svc-acct \
-   --from-file=key.json -n cert-manager
+# Provision DNS-01 solver secrets once (replace placeholders before running)
+# kubectl create secret generic -n cert-manager route53-secret \
+#   --from-literal=secret-access-key="YOUR_KEY_FROM_AWS"
+# kubectl create secret generic -n cert-manager clouddns-dns01-solver-svc-acct \
+#   --from-file=key.json
 
-kubectl create secret generic -n cert-manager route53-secret --from-literal=secret-access-key="YOUR_KEY_FROM_AWS"
+# Copy .example values files to gitignored values.local.yaml and edit locally:
+# cp ./charts/leenet-ingress/values.example.yaml ./charts/leenet-ingress/values.local.yaml
+# cp ./charts/hls-origin/values.example.yaml ./charts/hls-origin/values.local.yaml
 
-helm install leenet-ingress ./charts/leenet-ingress --namespace default
-kubectl get Issuers,ClusterIssuers,Certificates,CertificateRequests,Orders,Challenges --all-namespaces
+# Install/upgrade ingress & cert-manager issuers
+# (Use --reuse-values on brownfield upgrades to preserve live values; omit on clean-room first install)
+# helm upgrade --install leenet-ingress ./charts/leenet-ingress \
+#   --namespace default \
+#   --reuse-values \
+#   -f ./charts/leenet-ingress/values.local.yaml
 
-helm install tnt86-nostr-rs-relay ./charts/tnt86-nostr-rs-relay
-helm install tnt86-shopstr ./charts/tnt86-shopstr
+# Create ingest auth secret once (preferred over passing token via Helm values)
+# INGEST_TOKEN="$(openssl rand -hex 32)"
+# kubectl create secret generic hls-origin-ingest-auth \
+#   --namespace default \
+#   --from-literal=token="$INGEST_TOKEN"
 
-helm install paintedravendesign-nostr-rs-relay ./charts/paintedravendesign-nostr-rs-relay
-helm install paintedravendesign-shopstr ./charts/paintedravendesign-shopstr
+# Install/upgrade outbound-only HLS origin/ingest pod for stream.dankapps.app
+# helm upgrade --install hls-origin ./charts/hls-origin \
+#   --namespace default \
+#   -f ./charts/hls-origin/values.local.yaml
 
-helm install whisper-live ./charts/whisper-live
-#export DDNSR53_CREDENTIALS_ACCESSKEYID=YOUR_ROUTE53_KEY_ID
-#export DDNSR53_CREDENTIALS_SECRETACCESSKEY=YOUR_ROUTE53_KEY_SECRET
+# Optional: Install/upgrade DDNS updater for Route53
+# helm upgrade --install ddns-route53 ./charts/ddns-route53 \
+#   --namespace default \
+#   --set route53.hostedZoneId="Z_YOUR_HOSTED_ZONE_ID" \
+#   --set 'route53.recordsSet[0].name=origin.example.com.' \
+#   --set Route53AccessKeyId="YOUR_ROUTE53_KEY_ID" \
+#   --set Route53SecretAccessKey="YOUR_ROUTE53_KEY_SECRET"
 
-#helm install ddns-route53 --namespace default --set Route53AccessKeyId=$DDNSR53_CREDENTIALS_ACCESSKEYID --set Route53SecretAccessKey=$DDNSR53_CREDENTIALS_SECRETACCESSKEY ./charts/ddns-route53
+echo "Review and uncomment the target install commands in setup.example.sh before running."

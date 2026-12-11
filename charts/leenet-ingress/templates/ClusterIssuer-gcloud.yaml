@@ -2,18 +2,17 @@ apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
   name: letsencrypt-gcloud-production-dns
-  namespace: default
 spec:
   acme:
     server: https://acme-v02.api.letsencrypt.org/directory
-    email: rleecharlie@gmail.com
+    email: {{ required "acme.email is required" .Values.acme.email | quote }}
     # Name of a secret used to store the ACME account private key
     privateKeySecretRef:
       name: issuer-account-key
     solvers:
       - dns01:
           cloudDNS:
-            project: probable-summer-476315-q1
+            project: {{ required "gcloud.project is required" .Values.gcloud.project | quote }}
             serviceAccountSecretRef:
-              name: clouddns-dns01-solver-svc-acct
-              key: key.json
+              name: {{ .Values.gcloud.secretName | default "clouddns-dns01-solver-svc-acct" }}
+              key: {{ .Values.gcloud.secretKey | default "key.json" }}

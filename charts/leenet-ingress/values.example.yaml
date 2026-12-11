@@ -1,0 +1,15 @@
+# Copy to values.local.yaml (gitignored) and fill in real values before running helm upgrade.
+
+acme:
+  email: "admin@example.invalid"
+
+route53:
+  accessKeyID: "[REDACTED-akia]"
+  region: "us-west-2"
+  secretName: "route53-secret"
+  [REDACTED-kv_secret]"
+
+gcloud:
+  project: "example-gcp-project-id"
+  secretName: "clouddns-dns01-solver-svc-acct"
+  [REDACTED-kv_secret]"

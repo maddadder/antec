@@ -1,10 +1,23 @@
-Route53AccessKeyId: SEE_SETUP_SH_EXAMPLE
-Route53SecretAccessKey: SEE_SETUP_SH_EXAMPLE
-resources: 
-  # We usually recommend not to specify default resources and to leave this as a conscious
-  # choice for the user. This also increases chances charts run on environments with little
-  # resources, such as Minikube. If you do want to specify resources, uncomment the following
-  # lines, adjust them as necessary, and remove the curly braces after 'resources:'.
+Route53AccessKeyId: ""
+Route53SecretAccessKey: ""
+image:
+  repository: docker.io/crazymax/ddns-route53
+  tag: "2.12.0"
+  pullPolicy: IfNotPresent
+route53:
+  hostedZoneId: ""
+  recordsSet: []
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+resources:
   limits:
     cpu: 100m
     memory: 128Mi

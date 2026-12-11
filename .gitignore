@@ -35,3 +35,10 @@ override.tf.json
 .terraform.lock.hcl
 
 terraform.tfvars
+*.tfvars
+!*.tfvars.example
+charts/*/values.local.yaml
+charts/*/values.local.yml
+*.secret.yaml
+*.secret.yml
+ingest.token

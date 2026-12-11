@@ -1,0 +1,12 @@
+# Copy to terraform.tfvars (gitignored) and set origin_host locally,
+# or leave origin_host unset here and inject via:
+#   export TF_VAR_origin_host="your-ddns-hostname.example"
+
+app_name             = "homelab"
+region               = "westus2"
+environment          = "prod"
+nginx_image          = "public.ecr.aws/nginx/nginx:1.27.3-alpine"
+allowed_http_cidrs   = ["0.0.0.0/0"]
+allowed_egress_cidrs = ["0.0.0.0/0"]
+origin_host          = "origin.example.invalid"
+origin_port          = 443

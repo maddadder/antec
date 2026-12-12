@@ -19,6 +19,83 @@ redact_output() {
 ok()   { PASS=$((PASS + 1)); echo "[PASS] $1" | redact_output; }
 fail() { FAIL=$((FAIL + 1)); echo "[FAIL] $1" | redact_output; }
 
+if [[ "${1:-}" == "--external" ]]; then
+  HOST="${2:-${ANTEC_PUBLIC_HOST:-}}"
+  if [[ -z "$HOST" ]] && command -v kubectl >/dev/null 2>&1; then
+    HOST="$(kubectl get ingress hls-origin -n default -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || true)"
+  fi
+  if [[ -z "$HOST" ]]; then
+    fail "Public host not provided and Ingress host unavailable (pass host arg or set ANTEC_PUBLIC_HOST)"
+    echo "SUMMARY: pass=$PASS fail=$FAIL"
+    exit 1
+  fi
+
+  EDGE_IP="${AZURE_EDGE_IP:-}"
+  RESOLVE_ARGS=()
+  CONNECT_HOST="$HOST"
+  if [[ -n "$EDGE_IP" ]]; then
+    RESOLVE_ARGS=(--resolve "$HOST:443:$EDGE_IP")
+    CONNECT_HOST="$EDGE_IP"
+  fi
+
+  set +e
+  TLS_OUT="$(openssl s_client -connect "${CONNECT_HOST}:443" -servername "$HOST" </dev/null 2>/dev/null)"
+  TLS_RC=$?
+  set -e
+  VERIFY_CODE="$(grep -E 'Verify return code:' <<<"$TLS_OUT" | head -n1 | sed -E 's/.*Verify return code: ([0-9]+).*/\1/' || true)"
+  if [[ "$TLS_RC" -eq 0 && "$VERIFY_CODE" == "0" ]]; then
+    ok "External TLS passthrough verified (verify_code=0)"
+  else
+    fail "External TLS passthrough failed (openssl_rc=${TLS_RC} verify_code=${VERIFY_CODE:-unknown})"
+  fi
+
+  set +e
+  UNAUTH_OUT="$(curl -sS --connect-timeout 5 -o /dev/null -w '%{http_code} %{ssl_verify_result}' -X PUT ${RESOLVE_ARGS[@]+"${RESOLVE_ARGS[@]}"} "https://$HOST/ingest/seg_0.ts" 2>/dev/null)"
+  UNAUTH_RC=$?
+  set -e
+  read -r UNAUTH_CODE UNAUTH_SSL <<<"${UNAUTH_OUT:-000 0}"
+  if [[ "$UNAUTH_RC" -eq 0 && "$UNAUTH_CODE" == "401" ]]; then
+    ok "External unauthenticated /ingest PUT returned 401"
+  else
+    fail "External unauthenticated /ingest PUT failed (curl_rc=${UNAUTH_RC} http=${UNAUTH_CODE} ssl_verify=${UNAUTH_SSL})"
+  fi
+
+  set +e
+  M3U8_OUT="$(curl -sS --connect-timeout 5 -o "$TMP/index.m3u8" -w '%{http_code} %{ssl_verify_result}' ${RESOLVE_ARGS[@]+"${RESOLVE_ARGS[@]}"} "https://$HOST/index.m3u8" 2>/dev/null)"
+  M3U8_RC=$?
+  set -e
+  read -r M3U8_CODE M3U8_SSL <<<"${M3U8_OUT:-000 0}"
+  if [[ "$M3U8_RC" -eq 0 && "$M3U8_CODE" == "200" ]]; then
+    SEG_REL="$(grep -v '^#' "$TMP/index.m3u8" | grep -v '^[[:space:]]*$' | head -n1 || true)"
+    SEG_REL="${SEG_REL:-seg_0.ts}"
+    if [[ "$SEG_REL" == /* ]]; then
+      SEG_URL="https://$HOST$SEG_REL"
+    else
+      SEG_URL="https://$HOST/$SEG_REL"
+    fi
+    set +e
+    SEG_OUT="$(curl -sS --connect-timeout 5 -o "$TMP/ext_out.ts" -w '%{http_code} %{ssl_verify_result}' ${RESOLVE_ARGS[@]+"${RESOLVE_ARGS[@]}"} "$SEG_URL" 2>/dev/null)"
+    SEG_RC=$?
+    set -e
+    read -r SEG_CODE SEG_SSL <<<"${SEG_OUT:-000 0}"
+    if [[ "$SEG_RC" -eq 0 && "$SEG_CODE" == "200" ]]; then
+      PROBE_OUT="$(ffprobe -v error -show_entries stream=codec_type,codec_name -of default=nw=1:nk=1 "$TMP/ext_out.ts" 2>/dev/null || true)"
+      if grep -qx 'aac' <<<"$PROBE_OUT" && grep -qx 'audio' <<<"$PROBE_OUT"; then
+        ok "External HLS playback + ffprobe AAC audio OK (http=200)"
+      else
+        fail "External HLS ffprobe check failed (http=200 codec=$(tr '\n' ',' <<<"$PROBE_OUT" | sed 's/,$//'))"
+      fi
+    else
+      fail "External HLS segment fetch failed (curl_rc=${SEG_RC} http=${SEG_CODE} ssl_verify=${SEG_SSL})"
+    fi
+  else
+    fail "External HLS playlist fetch failed (curl_rc=${M3U8_RC} http=${M3U8_CODE} ssl_verify=${M3U8_SSL})"
+  fi
+
+  echo "SUMMARY: pass=$PASS fail=$FAIL"
+  exit "$(( FAIL > 0 ? 1 : 0 ))"
+fi
+
 # 1. Azure Edge: iterate enabled subscriptions to locate ACI + Public IP/LB
 if ! az account show >/dev/null 2>&1; then
   fail "az CLI not logged in (skipping Azure Edge checks)"

@@ -193,6 +193,119 @@ if [[ "${1:-}" == "--external" ]]; then
   exit "$(( FAIL > 0 ? 1 : 0 ))"
 fi
 
+if [[ "${1:-}" == "--soak" ]]; then
+  HOST="${2:-${ANTEC_PUBLIC_HOST:-}}"
+  if [[ -z "$HOST" ]] && command -v kubectl >/dev/null 2>&1; then
+    HOST="$(kubectl get ingress hls-origin -n default -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || true)"
+  fi
+  if [[ -z "$HOST" ]]; then
+    fail "Public host not provided and Ingress host unavailable (pass host arg or set ANTEC_PUBLIC_HOST)"
+    echo "SUMMARY: pass=$PASS fail=$FAIL"
+    exit 1
+  fi
+
+  SOAK_SAMPLES="${SOAK_SAMPLES:-3}"
+  SOAK_INTERVAL="${SOAK_INTERVAL:-4}"
+  SOAK_OK=1
+  SEQ_LIST=""
+  for i in $(seq 1 "$SOAK_SAMPLES"); do
+    set +e
+    M3U8_CODE="$(curl -sS --connect-timeout 5 -D "$TMP/hdr_${i}.txt" -o "$TMP/soak_${i}.m3u8" -w '%{http_code}' "https://$HOST/index.m3u8" 2>/dev/null)"
+    M3U8_RC=$?
+    set -e
+    if [[ "$M3U8_RC" -ne 0 || "$M3U8_CODE" != "200" ]]; then
+      SOAK_OK=0
+      fail "Soak sample ${i}/${SOAK_SAMPLES} playlist fetch failed (curl_rc=${M3U8_RC} http=${M3U8_CODE:-000})"
+      break
+    fi
+    if ! grep -qi '^access-control-allow-origin: \*' "$TMP/hdr_${i}.txt" || ! grep -q '^#EXTM3U' "$TMP/soak_${i}.m3u8"; then
+      SOAK_OK=0
+      fail "Soak sample ${i}/${SOAK_SAMPLES} missing CORS wildcard or #EXTM3U"
+      break
+    fi
+    SEQ="$(grep -E '^#EXT-X-MEDIA-SEQUENCE:' "$TMP/soak_${i}.m3u8" | head -n1 | cut -d: -f2 | tr -d '[:space:]' || true)"
+    SEQ_LIST="${SEQ_LIST}${SEQ:-?},"
+    SEG_REL="$(grep -v '^#' "$TMP/soak_${i}.m3u8" | grep -v '^[[:space:]]*$' | tail -n1 || true)"
+    if [[ -z "$SEG_REL" ]]; then
+      SOAK_OK=0
+      fail "Soak sample ${i}/${SOAK_SAMPLES} playlist has no segments"
+      break
+    fi
+    SEG_URL="https://$HOST/${SEG_REL#/}"
+    set +e
+    SEG_CODE="$(curl -sS --connect-timeout 5 -o "$TMP/soak_${i}.ts" -w '%{http_code}' "$SEG_URL" 2>/dev/null)"
+    SEG_RC=$?
+    set -e
+    if [[ "$SEG_RC" -ne 0 || "$SEG_CODE" != "200" ]]; then
+      SOAK_OK=0
+      fail "Soak sample ${i}/${SOAK_SAMPLES} segment fetch failed (curl_rc=${SEG_RC} http=${SEG_CODE:-000})"
+      break
+    fi
+    PROBE_OUT="$(ffprobe -v error -show_entries stream=codec_type,codec_name -of default=nw=1:nk=1 "$TMP/soak_${i}.ts" 2>/dev/null || true)"
+    if ! grep -qx 'aac' <<<"$PROBE_OUT" || ! grep -qx 'audio' <<<"$PROBE_OUT"; then
+      SOAK_OK=0
+      fail "Soak sample ${i}/${SOAK_SAMPLES} ffprobe AAC audio failed"
+      break
+    fi
+    [[ "$i" -lt "$SOAK_SAMPLES" ]] && sleep "$SOAK_INTERVAL"
+  done
+  if [[ "$SOAK_OK" -eq 1 ]]; then
+    ok "Live Mixxx -> Nostr HLS soak passed (${SOAK_SAMPLES} samples, sequences=${SEQ_LIST%,})"
+  fi
+
+  # Log privacy audit (never prints raw logs)
+  if command -v kubectl >/dev/null 2>&1; then
+    HLS_LOGS="$(kubectl logs -n default -l app.kubernetes.io/name=hls-origin --tail=200 2>/dev/null || true)"
+    if grep -Eq '([0-9]{1,3}\.){3}[0-9]{1,3}|Bearer ' <<<"$HLS_LOGS"; then
+      fail "Privacy audit: hls-origin logs contain IP or Bearer token"
+    else
+      ok "Privacy audit: hls-origin logs contain zero client IPs and zero Bearer tokens"
+    fi
+
+    ING_LOGS=""
+    for ns in ingress ingress-nginx; do
+      ING_LOGS="$(kubectl logs -n "$ns" -l name=nginx-ingress-microk8s --tail=200 2>/dev/null || kubectl logs -n "$ns" -l app.kubernetes.io/name=ingress-nginx --tail=200 2>/dev/null || true)"
+      [[ -n "$ING_LOGS" ]] && break
+    done
+    if grep -Eq "${HOST//./\\.}|/ingest/|/seg_[0-9]+\.ts|/index\.m3u8" <<<"$ING_LOGS"; then
+      fail "Privacy audit: ingress controller logs contain stream host/path access entries"
+    else
+      ok "Privacy audit: ingress controller logs contain zero stream access entries"
+    fi
+
+    # Non-hls-origin workload readiness summary
+    NON_HLS_TOTAL=0; NON_HLS_NOT_READY=0
+    while IFS=$'\t' read -r d_ns d_name d_des d_rdy; do
+      [[ -z "$d_name" || "$d_name" == "hls-origin" ]] && continue
+      NON_HLS_TOTAL=$((NON_HLS_TOTAL + 1))
+      if [[ "${d_des:-0}" -gt 0 && "${d_rdy:-0}" -lt "${d_des:-0}" ]]; then
+        NON_HLS_NOT_READY=$((NON_HLS_NOT_READY + 1))
+      fi
+    done < <(kubectl get deploy -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.replicas}{"\t"}{.status.readyReplicas}{"\n"}{end}' 2>/dev/null || true)
+    if [[ "$NON_HLS_NOT_READY" -eq 0 ]]; then
+      ok "All non-hls-origin Deployments Ready (checked=${NON_HLS_TOTAL})"
+    else
+      fail "Some non-hls-origin Deployments not Ready (not_ready=${NON_HLS_NOT_READY}/${NON_HLS_TOTAL})"
+    fi
+  fi
+
+  if command -v az >/dev/null 2>&1 && az account show >/dev/null 2>&1; then
+    DEF_RG="${AZ_RESOURCE_GROUP:-homelabrg-resource-group}"
+    ACI_NAME="$(az resource list -g "$DEF_RG" --resource-type Microsoft.ContainerInstance/containerGroups --query "[0].name" -o tsv 2>/dev/null || true)"
+    if [[ -n "$ACI_NAME" ]]; then
+      ACI_LOGS="$(az container logs -g "$DEF_RG" -n "$ACI_NAME" --tail 200 2>/dev/null || true)"
+      if grep -Eq '([0-9]{1,3}\.){3}[0-9]{1,3}' <<<"$ACI_LOGS"; then
+        fail "Privacy audit: Azure ACI logs contain IPv4 addresses"
+      else
+        ok "Privacy audit: Azure ACI logs contain zero client IPs"
+      fi
+    fi
+  fi
+
+  echo "SUMMARY: pass=$PASS fail=$FAIL"
+  exit "$(( FAIL > 0 ? 1 : 0 ))"
+fi
+
 # 1. Azure Edge: iterate enabled subscriptions to locate ACI + Public IP/LB
 if ! az account show >/dev/null 2>&1; then
   fail "az CLI not logged in (skipping Azure Edge checks)"

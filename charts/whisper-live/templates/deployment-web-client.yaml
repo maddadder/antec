@@ -27,6 +27,14 @@ spec:
               - ALL
         ports:
         - containerPort: 80
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 80
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 80
         env:
         - name: WS_URL
           value: "ws://whisper-live-service:9090"

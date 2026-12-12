@@ -217,7 +217,7 @@ Every step below includes the exact command and the verification check that prov
 
 ## encoder Outbound HLS Push Contract (`hls-origin`)
 
-`hls-origin` (`https://stream.example.invalid` by default) accepts **outbound HTTPS pushes from encoder** and serves **public CORS-enabled HLS playback** without any inbound port-forwarding to the DJ PC.
+`hls-origin` (`https://stream.example.invalid` by default) accepts **outbound HTTPS pushes from encoder** and serves **public CORS-enabled HLS playback** without any inbound port-forwarding to the DJ PC. For the audio-host setup (`ingest_token`, `NOSTR_STREAM_INGEST_URL` in `.env`, `start_dj.sh --stream-start` / `--stream-stop`), see `external-client-docs` and `external-client-docs`.
 
 ### Authentication & Limits
 - **Header:** `Authorization: Bearer <INGEST_TOKEN>` (read from `hls-origin-ingest-auth` secret key `token`). Missing or invalid tokens return `401 Unauthorized`.

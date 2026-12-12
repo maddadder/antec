@@ -275,13 +275,13 @@ if [[ "${1:-}" == "--soak" ]]; then
 
     # Non-hls-origin workload readiness summary
     NON_HLS_TOTAL=0; NON_HLS_NOT_READY=0
-    while IFS=$'\t' read -r d_ns d_name d_des d_rdy; do
+    while IFS=$'\t' read -r d_name d_des d_rdy; do
       [[ -z "$d_name" || "$d_name" == "hls-origin" ]] && continue
       NON_HLS_TOTAL=$((NON_HLS_TOTAL + 1))
       if [[ "${d_des:-0}" -gt 0 && "${d_rdy:-0}" -lt "${d_des:-0}" ]]; then
         NON_HLS_NOT_READY=$((NON_HLS_NOT_READY + 1))
       fi
-    done < <(kubectl get deploy -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.replicas}{"\t"}{.status.readyReplicas}{"\n"}{end}' 2>/dev/null || true)
+    done < <(kubectl get deploy -A -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.replicas}{"\t"}{.status.readyReplicas}{"\n"}{end}' 2>/dev/null || true)
     if [[ "$NON_HLS_NOT_READY" -eq 0 ]]; then
       ok "All non-hls-origin Deployments Ready (checked=${NON_HLS_TOTAL})"
     else

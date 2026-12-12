@@ -46,9 +46,19 @@ else
 
   if [[ -z "$FOUND_SUB" || -z "$ACI" ]]; then
     if [[ -f terraform/terraform.tfstate ]]; then
-      TF_SUB="$(jq -r '.. | .id? // empty' terraform/terraform.tfstate 2>/dev/null | grep -oE '/subscriptions/[^/]+' | head -n1 | cut -d/ -f3 || true)"
+      TF_PATH="$(jq -r '.. | .id? // empty' terraform/terraform.tfstate 2>/dev/null | grep -oE '/subscriptions/[^/]+/resourceGroups/[^/]+' | head -n1 || true)"
+      TF_SUB="$(cut -d/ -f3 <<<"$TF_PATH")"
+      TF_RG="$(cut -d/ -f5 <<<"$TF_PATH")"
       if [[ -n "$TF_SUB" ]] && ! az account list --query "[?state=='Enabled'].id" -o tsv 2>/dev/null | grep -Fxq "$TF_SUB"; then
         fail "ACI not found across ${SUB_COUNT} enabled subscription(s) (fault=az_cli_wrong_subscription_or_tenant)"
+      elif [[ -n "$TF_SUB" && -n "$TF_RG" ]]; then
+        RG_EXISTS="$(az group exists --subscription "$TF_SUB" -n "$TF_RG" 2>/dev/null || echo false)"
+        if [[ "$RG_EXISTS" != "true" ]]; then
+          fail "ACI not found in Azure (fault=azure_rg_missing_reapply_terraform)"
+        else
+          RG_RES="$(az resource list --subscription "$TF_SUB" -g "$TF_RG" --query "length(@)" -o tsv 2>/dev/null || echo 0)"
+          fail "ACI not found in Azure RG (fault=azure_rg_present_aci_missing rg_resources=${RG_RES})"
+        fi
       else
         fail "ACI not found across ${SUB_COUNT} enabled subscription(s) (fault=aci_missing_in_azure)"
       fi
@@ -193,11 +203,27 @@ else
   if [[ -n "$FIRST_NODE" ]]; then
     NODE_IP="$(kubectl get node "$FIRST_NODE" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null || true)"
   fi
+
+  TEST_IP="$INGRESS_IP"
+  TEST_TARGET="lb_vip"
   if [[ -n "$HOST" ]] && ! curl -s --connect-timeout 2 -o /dev/null --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/" 2>/dev/null; then
+    SPK_READY="$(kubectl get pods -n metallb-system -l component=speaker --no-headers 2>/dev/null | grep -c 'Running' || true)"
+    POOL_CNT="$(kubectl get ipaddresspools.metallb.io -n metallb-system --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+    L2_CNT="$(kubectl get l2advertisements.metallb.io -n metallb-system --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+    SUBNET_MATCH="unknown"
+    if [[ -n "$NODE_IP" ]]; then
+      if [[ "${INGRESS_IP%.*}" == "${NODE_IP%.*}" ]]; then
+        SUBNET_MATCH="same_24"
+      else
+        SUBNET_MATCH="different_24"
+      fi
+    fi
     if [[ -n "$NODE_IP" && "$NODE_IP" != "$INGRESS_IP" ]] && curl -s --connect-timeout 2 -o /dev/null --resolve "$HOST:443:$NODE_IP" "https://$HOST/" 2>/dev/null; then
-      fail "LoadBalancer :443 unreachable from this host (fault=metallb_vip_unreachable_node_ip_ok)"
+      fail "LoadBalancer :443 unreachable from this host (fault=metallb_vip_unreachable_node_ip_ok speaker_running=${SPK_READY} pools=${POOL_CNT} l2adv=${L2_CNT} subnet=${SUBNET_MATCH})"
+      TEST_IP="$NODE_IP"
+      TEST_TARGET="node_ip_fallback"
     else
-      fail "LoadBalancer :443 unreachable from this host (fault=lb_and_node_443_unreachable_check_lan_routing_or_host_firewall)"
+      fail "LoadBalancer :443 unreachable from this host (fault=lb_and_node_443_unreachable speaker_running=${SPK_READY} pools=${POOL_CNT} l2adv=${L2_CNT} subnet=${SUBNET_MATCH})"
     fi
   fi
 
@@ -220,49 +246,49 @@ else
     push_code="000"; push_rc=0; push_ssl="0"
     for f in "$TMP"/seg_*.ts "$TMP/index.m3u8"; do
       set +e
-      out="$(curl -sS --connect-timeout 3 -o /dev/null -w '%{http_code} %{ssl_verify_result}' --resolve "$HOST:443:$INGRESS_IP" -H "Authorization: Bearer $TOKEN" -T "$f" "https://$HOST/ingest/$(basename "$f")" 2>/dev/null)"
+      out="$(curl -sS --connect-timeout 3 -o /dev/null -w '%{http_code} %{ssl_verify_result}' --resolve "$HOST:443:$TEST_IP" -H "Authorization: Bearer $TOKEN" -T "$f" "https://$HOST/ingest/$(basename "$f")" 2>/dev/null)"
       push_rc=$?
       set -e
       read -r push_code push_ssl <<<"${out:-000 0}"
       [[ "$push_rc" -eq 0 && "$push_code" =~ ^20[014]$ ]] || break
     done
     if [[ "$push_rc" -eq 0 && "$push_code" =~ ^20[014]$ ]]; then
-      ok "HLS LAN push succeeded (http=${push_code})"
+      ok "HLS LAN push succeeded (target=${TEST_TARGET} http=${push_code})"
     elif [[ "$push_code" =~ ^0+$ ]]; then
-      fail "HLS LAN push failed (http=${push_code} fault=$(curl_fault "$push_rc" "$push_ssl"))"
+      fail "HLS LAN push failed (target=${TEST_TARGET} http=${push_code} fault=$(curl_fault "$push_rc" "$push_ssl"))"
     else
-      fail "HLS LAN push failed (http=${push_code})"
+      fail "HLS LAN push failed (target=${TEST_TARGET} http=${push_code})"
     fi
 
     set +e
-    out="$(curl -sS --connect-timeout 3 -o "$TMP/out.ts" -w '%{http_code} %{ssl_verify_result}' --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/seg_0.ts" 2>/dev/null)"
+    out="$(curl -sS --connect-timeout 3 -o "$TMP/out.ts" -w '%{http_code} %{ssl_verify_result}' --resolve "$HOST:443:$TEST_IP" "https://$HOST/seg_0.ts" 2>/dev/null)"
     play_rc=$?
     set -e
     read -r play_code play_ssl <<<"${out:-000 0}"
     if [[ "$play_rc" -eq 0 && "$play_code" == "200" ]]; then
       CODEC="$(ffprobe -v error -show_entries stream=codec_type -of default=nw=1:nk=1 "$TMP/out.ts" 2>/dev/null | head -n1 || true)"
       if [[ "$CODEC" == "audio" ]]; then
-        ok "HLS LAN playback + ffprobe audio OK (http=200)"
+        ok "HLS LAN playback + ffprobe audio OK (target=${TEST_TARGET} http=200)"
       else
-        fail "HLS LAN playback/ffprobe failed (http=200 codec=${CODEC:-none})"
+        fail "HLS LAN playback/ffprobe failed (target=${TEST_TARGET} http=200 codec=${CODEC:-none})"
       fi
     elif [[ "$play_code" =~ ^0+$ ]]; then
-      fail "HLS LAN playback failed (http=${play_code} fault=$(curl_fault "$play_rc" "$play_ssl"))"
+      fail "HLS LAN playback failed (target=${TEST_TARGET} http=${play_code} fault=$(curl_fault "$play_rc" "$play_ssl"))"
     else
-      fail "HLS LAN playback failed (http=${play_code})"
+      fail "HLS LAN playback failed (target=${TEST_TARGET} http=${play_code})"
     fi
 
     set +e
-    out="$(curl -s --connect-timeout 3 -o /dev/null -w '%{http_code} %{ssl_verify_result}' -X PUT --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/ingest/seg_0.ts" 2>/dev/null)"
+    out="$(curl -s --connect-timeout 3 -o /dev/null -w '%{http_code} %{ssl_verify_result}' -X PUT --resolve "$HOST:443:$TEST_IP" "https://$HOST/ingest/seg_0.ts" 2>/dev/null)"
     unauth_rc=$?
     set -e
     read -r UNAUTH_CODE unauth_ssl <<<"${out:-000 0}"
     if [[ "$unauth_rc" -eq 0 && "$UNAUTH_CODE" == "401" ]]; then
-      ok "Unauthenticated /ingest PUT returned 401"
+      ok "Unauthenticated /ingest PUT returned 401 (target=${TEST_TARGET})"
     elif [[ "$UNAUTH_CODE" =~ ^0+$ ]]; then
-      fail "Unauthenticated /ingest PUT failed (http=${UNAUTH_CODE} fault=$(curl_fault "$unauth_rc" "$unauth_ssl"))"
+      fail "Unauthenticated /ingest PUT failed (target=${TEST_TARGET} http=${UNAUTH_CODE} fault=$(curl_fault "$unauth_rc" "$unauth_ssl"))"
     else
-      fail "Unauthenticated /ingest PUT returned $UNAUTH_CODE"
+      fail "Unauthenticated /ingest PUT returned $UNAUTH_CODE (target=${TEST_TARGET})"
     fi
   fi
 fi

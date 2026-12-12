@@ -83,7 +83,7 @@ if [[ "${1:-}" == "--external" ]]; then
       if [[ -n "$NAT_GW_ID" && -n "$EGRESS_PIP" && "$ACI_EGRESS" == "$EGRESS_PIP" ]]; then
         ok "Azure NAT Gateway attached and ACI egress matches EgressPublicIP"
       else
-        fail "Azure NAT Gateway / egress check failed (nat_gw_attached=$([[ -n "$NAT_GW_ID" ]] && echo yes || echo no) egress_matches_nat_gw=$([[ -n "$EGRESS_PIP" && "$ACI_EGRESS" == "$EGRESS_PIP" ]] && echo yes || echo no))"
+        fail "Azure NAT Gateway / egress check failed (nat_gw_attached=$([[ -n "$NAT_GW_ID" ]] && echo yes || echo no) egress_matches_nat_gw=$([[ -n "$EGRESS_PIP" && "$ACI_EGRESS" == "$EGRESS_PIP" ]] && echo yes || echo no) action=restart_aci_if_nat_gw_recently_attached)"
       fi
 
       ACI_PRIV_IP="$(az container show -g "$DEF_RG" -n "$ACI_NAME" --query "ipAddress.ip" -o tsv 2>/dev/null || true)"
@@ -99,8 +99,9 @@ if [[ "${1:-}" == "--external" ]]; then
       fi
 
       # shellcheck disable=SC2016
-      ORIGIN_CMD='UP=$(grep -A3 origin_upstream /etc/nginx/nginx.conf | grep default | sed "s/.*default[[:space:]]*//;s/[;\"]//g"); if [ -z "$UP" ]; then echo missing_stream_conf; else OH=${UP%:*}; OP=${UP##*:}; if ! nslookup "$OH" >/dev/null 2>&1; then echo dns_fail; elif nc -zw3 "$OH" "$OP" >/dev/null 2>&1; then echo ok; else echo timeout; fi; fi'
-      ORIGIN_RES="$(az container exec -g "$DEF_RG" -n "$ACI_NAME" --exec-command "/bin/sh -c '$ORIGIN_CMD'" 2>/dev/null | tr -d '[:space:]' || echo exec_fail)"
+      ORIGIN_CMD='UP=$(awk '\''/\$origin_upstream/,/\}/ { if ($1 == "default") { gsub(/[";]/, "", $2); print $2; exit } }'\'' /etc/nginx/nginx.conf); if [ -z "$UP" ]; then echo missing_stream_conf; else OH=${UP%:*}; OP=${UP##*:}; if ! nslookup "$OH" >/dev/null 2>&1; then echo dns_fail; elif nc -zw3 "$OH" "$OP" >/dev/null 2>&1; then echo ok; else echo timeout; fi; fi'
+      ORIGIN_B64="$(printf '%s' "$ORIGIN_CMD" | base64 | tr -d '\n')"
+      ORIGIN_RES="$(az container exec -g "$DEF_RG" -n "$ACI_NAME" --exec-command "/bin/sh -c 'echo ${ORIGIN_B64}|base64 -d|sh'" 2>/dev/null | tr -d '[:space:]' || echo exec_fail)"
       if [[ "$ORIGIN_RES" == "ok" ]]; then
         ok "ACI stream{} -> origin_host:443 TCP connect OK"
       else

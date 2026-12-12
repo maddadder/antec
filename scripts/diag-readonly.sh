@@ -1,113 +1,198 @@
 #!/usr/bin/env bash
 # Read-only, privacy-preserving diagnostic script for Antec.
-# Guarantees: no cluster/terraform/firewall writes; no secrets, tokens, IPs, or hostnames printed.
+# Guarantees: no cluster/terraform/firewall writes; no secrets, tokens, IPs, UUIDs, or hostnames printed.
 set -euo pipefail
 
 PASS=0; FAIL=0
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-ok()   { PASS=$((PASS + 1)); echo "[PASS] $1"; }
-fail() { FAIL=$((FAIL + 1)); echo "[FAIL] $1"; }
 
-# 1. Azure Edge: auto-discover ACI if defaults not found, check Running, :443 stream{}, outbound egress
+redact_output() {
+  sed -E \
+    -e 's/Bearer [^"[:space:]]+/Bearer [REDACTED]/g' \
+    -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/[REDACTED_UUID]/g' \
+    -e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/[REDACTED_IP]/g' \
+    -e 's/([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}/[REDACTED_IP6]/g' \
+    -e 's/[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\.(app|com|net|org|io|link|invalid|local|internal|azurecontainer\.io)/[REDACTED_HOST]/g'
+}
+
+ok()   { PASS=$((PASS + 1)); echo "[PASS] $1" | redact_output; }
+fail() { FAIL=$((FAIL + 1)); echo "[FAIL] $1" | redact_output; }
+
+# 1. Azure Edge: iterate enabled subscriptions to locate ACI + Public IP/LB
 if ! az account show >/dev/null 2>&1; then
-  fail "az CLI not logged in (skipping Azure ACI checks)"
+  fail "az CLI not logged in (skipping Azure Edge checks)"
 else
-  RG="${AZ_RESOURCE_GROUP:-homelabrg-resource-group}"
-  ACI="${AZ_ACI_NAME:-homelab-containergroup}"
-  STATE="$(az container show -g "$RG" -n "$ACI" --query instanceView.state -o tsv 2>/dev/null || true)"
-  if [[ -z "$STATE" ]]; then
-    IFS=$'\t' read -r RG ACI STATE < <(az container list --query "[0].[resourceGroup,name,instanceView.state]" -o tsv 2>/dev/null || true)
-  fi
+  FOUND_SUB=""
+  RG=""
+  ACI=""
+  STATE=""
+  DEF_RG="${AZ_RESOURCE_GROUP:-homelabrg-resource-group}"
+  DEF_ACI="${AZ_ACI_NAME:-homelab-containergroup}"
 
-  if [[ "$STATE" == "Running" ]]; then
-    ok "ACI Running"
-    if az container exec -g "$RG" -n "$ACI" --exec-command \
-      "/bin/sh -c 'grep -q \"stream {\" /etc/nginx/nginx.conf && (ss -tln 2>/dev/null || netstat -tln) | grep -qE \"[:.]443[[:space:]]\"'" >/dev/null 2>&1; then
-      ok "ACI nginx stream{} listening on :443"
-    else
-      fail "ACI missing stream{} or :443 (check TF_VAR_origin_host)"
+  while IFS= read -r sub; do
+    [[ -z "$sub" ]] && continue
+    STATE="$(az container show --subscription "$sub" -g "$DEF_RG" -n "$DEF_ACI" --query instanceView.state -o tsv 2>/dev/null || true)"
+    if [[ -n "$STATE" ]]; then
+      FOUND_SUB="$sub"; RG="$DEF_RG"; ACI="$DEF_ACI"; break
     fi
+    IFS=$'\t' read -r RG ACI STATE < <(az container list --subscription "$sub" --query "[0].[resourceGroup,name,instanceView.state]" -o tsv 2>/dev/null || true)
+    if [[ -n "$ACI" ]]; then
+      FOUND_SUB="$sub"; break
+    fi
+  done < <(az account list --query "[?state=='Enabled'].id" -o tsv 2>/dev/null || true)
 
-    if az container exec -g "$RG" -n "$ACI" --exec-command \
-      "/bin/sh -c 'wget -qO- --timeout=5 https://api.ipify.org >/dev/null 2>&1'" >/dev/null 2>&1; then
-      ok "ACI outbound :443 egress works"
-    else
-      fail "ACI outbound :443 failed (disable_outbound_snat=true without NAT Gateway)"
-    fi
+  if [[ -z "$FOUND_SUB" || -z "$ACI" ]]; then
+    fail "ACI not found in any enabled Azure subscription"
   else
-    fail "ACI not Running (state=${STATE:-not-found})"
+    PIP_CNT="$(az network public-ip list --subscription "$FOUND_SUB" -g "$RG" --query "length(@)" -o tsv 2>/dev/null || echo 0)"
+    LB_NAME="$(az network lb list --subscription "$FOUND_SUB" -g "$RG" --query "[0].name" -o tsv 2>/dev/null || true)"
+    if [[ "${PIP_CNT:-0}" -ge 1 && -n "$LB_NAME" ]]; then
+      ok "Azure Public IP and LoadBalancer located"
+    else
+      fail "Azure Public IP or LoadBalancer missing in ACI resource group"
+    fi
+
+    if [[ "$STATE" == "Running" ]]; then
+      ok "ACI Running"
+      if az container exec --subscription "$FOUND_SUB" -g "$RG" -n "$ACI" --exec-command \
+        "/bin/sh -c 'grep -q \"stream {\" /etc/nginx/nginx.conf && (ss -tln 2>/dev/null || netstat -tln) | grep -qE \"[:.]443[[:space:]]\"'" >/dev/null 2>&1; then
+        ok "ACI nginx stream{} listening on :443"
+      else
+        fail "ACI missing stream{} or :443 (fault=missing_stream_or_443)"
+      fi
+
+      if az container exec --subscription "$FOUND_SUB" -g "$RG" -n "$ACI" --exec-command \
+        "/bin/sh -c 'wget -qO- --timeout=5 https://api.ipify.org >/dev/null 2>&1'" >/dev/null 2>&1; then
+        ok "ACI outbound :443 egress works"
+      else
+        SNAT_DISABLED=0; NAT_CNT=0; OUT_CNT=0
+        if [[ -n "$LB_NAME" ]]; then
+          SNAT_DISABLED="$(az network lb rule list --subscription "$FOUND_SUB" -g "$RG" --lb-name "$LB_NAME" --query "[?disableOutboundSnat==\`true\`] | length(@)" -o tsv 2>/dev/null || echo 0)"
+          OUT_CNT="$(az network lb outbound-rule list --subscription "$FOUND_SUB" -g "$RG" --lb-name "$LB_NAME" --query "length(@)" -o tsv 2>/dev/null || echo 0)"
+        fi
+        NAT_CNT="$(az network nat gateway list --subscription "$FOUND_SUB" -g "$RG" --query "length(@)" -o tsv 2>/dev/null || echo 0)"
+        if [[ "${SNAT_DISABLED:-0}" -ge 1 && "${NAT_CNT:-0}" -eq 0 && "${OUT_CNT:-0}" -eq 0 ]]; then
+          fail "ACI outbound :443 failed (fault=disable_outbound_snat_without_nat_gateway)"
+        else
+          fail "ACI outbound :443 failed (fault=egress_blocked)"
+        fi
+      fi
+    else
+      fail "ACI not Running (state=${STATE:-unknown})"
+    fi
   fi
 fi
 
-# 2. MicroK8s Origin: hls-origin Ready (+ waiting reason), cert-manager Ready, NetworkPolicy
+# 2. MicroK8s Origin: hls-origin Ready (+ redacted waiting/termination reason & last error line)
 READY="$(kubectl get deploy hls-origin -n default -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo 0)"
 if [[ "${READY:-0}" -ge 1 ]]; then
   ok "hls-origin Ready"
 else
-  POD_STATE="$(kubectl get pods -n default -l app.kubernetes.io/name=hls-origin -o jsonpath='{.items[0].status.phase}/{.items[0].status.containerStatuses[0].state.waiting.reason}' 2>/dev/null || echo "not-deployed")"
-  fail "hls-origin not Ready (pod=${POD_STATE:-not-deployed})"
+  POD_NAME="$(kubectl get pods -n default -l app.kubernetes.io/name=hls-origin -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+  POD_PHASE="$(kubectl get pods -n default -l app.kubernetes.io/name=hls-origin -o jsonpath='{.items[0].status.phase}' 2>/dev/null || echo "not-deployed")"
+  WAIT_REASON="$(kubectl get pods -n default -l app.kubernetes.io/name=hls-origin -o jsonpath='{.items[0].status.containerStatuses[0].state.waiting.reason}' 2>/dev/null || true)"
+  TERM_REASON="$(kubectl get pods -n default -l app.kubernetes.io/name=hls-origin -o jsonpath='{.items[0].status.containerStatuses[0].lastState.terminated.reason}' 2>/dev/null || true)"
+  [[ -z "$TERM_REASON" ]] && TERM_REASON="$(kubectl get pods -n default -l app.kubernetes.io/name=hls-origin -o jsonpath='{.items[0].status.containerStatuses[0].state.terminated.reason}' 2>/dev/null || true)"
+  LAST_ERR=""
+  if [[ -n "$POD_NAME" ]]; then
+    LAST_ERR="$(kubectl logs -n default "$POD_NAME" --tail=1 2>/dev/null || kubectl logs -n default "$POD_NAME" --previous --tail=1 2>/dev/null || true)"
+    LAST_ERR="${LAST_ERR//$'\n'/ }"
+  fi
+  fail "hls-origin not Ready (phase=${POD_PHASE:-unknown} waiting=${WAIT_REASON:-none} terminated=${TERM_REASON:-none} last_err=${LAST_ERR:-none})"
 fi
 
-if kubectl get certificates -n default -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null \
-  | grep -qv '^True$'; then
-  fail "Some Certificates not Ready"
+# Confirm all cert-manager Certificates across all namespaces are Ready
+CERT_TOTAL="$(kubectl get certificates -A --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+CERT_NOT_READY="$(kubectl get certificates -A -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null | grep -cv '^True$' || true)"
+if [[ "${CERT_TOTAL:-0}" -ge 1 && "${CERT_NOT_READY:-0}" -eq 0 ]]; then
+  ok "All Certificates Ready (count=${CERT_TOTAL})"
 else
-  ok "All Certificates Ready"
+  fail "Certificates not Ready (total=${CERT_TOTAL:-0} not_ready=${CERT_NOT_READY:-unknown})"
 fi
 
-if kubectl run netpol-test -n default --rm -i --restart=Never --image=busybox:1.36 \
-  -- wget -T 3 -qO- http://hls-origin.default.svc.cluster.local/healthz >/dev/null 2>&1; then
-  fail "NetworkPolicy did NOT block default pod -> hls-origin:8080"
+# Confirm NetworkPolicy blocks default-namespace pods from hls-origin:8080 (strictly read-only)
+NP_JSON="$(kubectl get networkpolicy hls-origin -n default -o json 2>/dev/null || true)"
+if [[ -n "$NP_JSON" ]] && jq -e '
+  (.spec.policyTypes | index("Ingress") != null) and
+  ([.spec.ingress[]?.from[]? | select(has("namespaceSelector")) | .namespaceSelector.matchLabels["kubernetes.io/metadata.name"]] | length > 0) and
+  ([.spec.ingress[]?.from[]? | select((has("namespaceSelector") | not) or (.namespaceSelector.matchLabels["kubernetes.io/metadata.name"] == "default"))] | length == 0) and
+  ([.spec.ingress[]?.ports[]?.port] == [8080])
+' <<<"$NP_JSON" >/dev/null 2>&1; then
+  PROBE_POD="$(kubectl get pods -n default --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null | grep -v '^hls-origin' | head -n1 || true)"
+  if [[ -n "$PROBE_POD" ]] && kubectl exec -n default "$PROBE_POD" -- sh -c 'command -v wget >/dev/null 2>&1' >/dev/null 2>&1; then
+    if kubectl exec -n default "$PROBE_POD" -- wget -T 3 -qO- http://hls-origin.default.svc.cluster.local/healthz >/dev/null 2>&1; then
+      fail "NetworkPolicy did NOT block default pod -> hls-origin:8080"
+    else
+      ok "NetworkPolicy blocks default pod -> hls-origin:8080"
+    fi
+  else
+    ok "NetworkPolicy restricts hls-origin:8080 ingress to ingress namespaces (default blocked)"
+  fi
 else
-  ok "NetworkPolicy blocks default pod -> hls-origin:8080"
+  fail "NetworkPolicy missing or does not block default -> hls-origin:8080"
 fi
 
-# 3. LAN HLS push + playback + 401 check (auto-discover LB IP; never fall back to public DNS)
-INGRESS_IP=""
+# 3. LoadBalancer IP + endpoint/node-placement readiness + LAN HLS push/playback/401
+LB_NS=""; LB_SVC=""; INGRESS_IP=""
 for ns in ingress ingress-nginx; do
-  INGRESS_IP="$(kubectl get svc -n "$ns" -o jsonpath='{.items[?(@.spec.type=="LoadBalancer")].status.loadBalancer.ingress[0].ip}' 2>/dev/null | awk '{print $1}' || true)"
-  [[ -n "$INGRESS_IP" ]] && break
+  IFS=$'\t' read -r LB_SVC INGRESS_IP < <(kubectl get svc -n "$ns" -o jsonpath='{range .items[?(@.spec.type=="LoadBalancer")]}{.metadata.name}{"\t"}{.status.loadBalancer.ingress[0].ip}{"\n"}{end}' 2>/dev/null | head -n1 || true)
+  if [[ -n "$INGRESS_IP" ]]; then
+    LB_NS="$ns"; break
+  fi
 done
-HOST="$(kubectl get ingress hls-origin -n default -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || true)"
-TOKEN="$(kubectl get secret hls-origin-ingest-auth -n default -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || true)"
 
 if [[ -z "$INGRESS_IP" ]]; then
   fail "No LoadBalancer IP found in ingress/ingress-nginx (skipping LAN HLS test)"
-elif [[ -z "$HOST" || -z "$TOKEN" ]]; then
-  fail "Missing hls-origin Ingress or hls-origin-ingest-auth Secret (skipping LAN HLS test)"
 else
-  ffmpeg -v error -f lavfi -i "sine=frequency=440:duration=4" -c:a aac -b:a 128k \
-    -f hls -hls_time 2 -hls_list_size 0 -hls_segment_filename "$TMP/seg_%d.ts" "$TMP/index.m3u8"
-  push_ok=1
-  for f in "$TMP"/seg_*.ts "$TMP/index.m3u8"; do
-    if ! curl -fsS --connect-timeout 3 --resolve "$HOST:443:$INGRESS_IP" -H "Authorization: Bearer $TOKEN" -T "$f" "https://$HOST/ingest/$(basename "$f")"; then
-      push_ok=0
-      break
-    fi
-  done
-  if [[ "$push_ok" -eq 1 ]]; then
-    ok "HLS LAN push succeeded"
+  EP_ADDRS="$(kubectl get endpoints -n "$LB_NS" "$LB_SVC" -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null || true)"
+  EXT_POLICY="$(kubectl get svc -n "$LB_NS" "$LB_SVC" -o jsonpath='{.spec.externalTrafficPolicy}' 2>/dev/null || echo "Cluster")"
+  EP_NODES="$(kubectl get endpoints -n "$LB_NS" "$LB_SVC" -o jsonpath='{.subsets[*].addresses[*].nodeName}' 2>/dev/null || true)"
+  if [[ -z "$EP_ADDRS" ]]; then
+    fail "LoadBalancer Service has no ready Endpoints (policy=${EXT_POLICY})"
+  elif [[ "$EXT_POLICY" == "Local" && -z "$EP_NODES" ]]; then
+    fail "LoadBalancer externalTrafficPolicy=Local has no node-placed Endpoints"
   else
-    fail "HLS LAN push failed (host/IP/token redacted)"
+    ok "LoadBalancer IP and Endpoints/node-placement ready (policy=${EXT_POLICY})"
   fi
 
-  if curl -fsS --connect-timeout 3 --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/seg_0.ts" -o "$TMP/out.ts"; then
-    CODEC="$(ffprobe -v error -show_entries stream=codec_type -of default=nw=1:nk=1 "$TMP/out.ts" | head -n1)"
-    if [[ "$CODEC" == "audio" ]]; then
-      ok "HLS LAN playback + ffprobe audio OK"
+  HOST="$(kubectl get ingress hls-origin -n default -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || true)"
+  TOKEN="$(kubectl get secret hls-origin-ingest-auth -n default -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+
+  if [[ -z "$EP_ADDRS" || -z "$HOST" || -z "$TOKEN" ]]; then
+    fail "Missing ready LB endpoints, hls-origin Ingress, or ingest Secret (skipping LAN HLS test)"
+  else
+    ffmpeg -v error -f lavfi -i "sine=frequency=440:duration=4" -c:a aac -b:a 128k \
+      -f hls -hls_time 2 -hls_list_size 0 -hls_segment_filename "$TMP/seg_%d.ts" "$TMP/index.m3u8"
+    push_code="000"
+    for f in "$TMP"/seg_*.ts "$TMP/index.m3u8"; do
+      push_code="$(curl -sS --connect-timeout 3 -o /dev/null -w '%{http_code}' --resolve "$HOST:443:$INGRESS_IP" -H "Authorization: Bearer $TOKEN" -T "$f" "https://$HOST/ingest/$(basename "$f")" 2>/dev/null || echo 000)"
+      [[ "$push_code" =~ ^20[014]$ ]] || break
+    done
+    if [[ "$push_code" =~ ^20[014]$ ]]; then
+      ok "HLS LAN push succeeded (http=${push_code})"
     else
-      fail "HLS LAN playback/ffprobe failed (codec=${CODEC:-none})"
+      fail "HLS LAN push failed (http=${push_code})"
     fi
-  else
-    fail "HLS LAN playback failed (host/IP redacted)"
-  fi
 
-  CODE="$(curl -s --connect-timeout 3 -o /dev/null -w '%{http_code}' -X PUT --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/ingest/seg_0.ts" || echo 000)"
-  if [[ "$CODE" == "401" ]]; then
-    ok "Unauthenticated /ingest PUT returned 401"
-  else
-    fail "Unauthenticated /ingest PUT returned $CODE"
+    play_code="$(curl -sS --connect-timeout 3 -o "$TMP/out.ts" -w '%{http_code}' --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/seg_0.ts" 2>/dev/null || echo 000)"
+    if [[ "$play_code" == "200" ]]; then
+      CODEC="$(ffprobe -v error -show_entries stream=codec_type -of default=nw=1:nk=1 "$TMP/out.ts" 2>/dev/null | head -n1 || true)"
+      if [[ "$CODEC" == "audio" ]]; then
+        ok "HLS LAN playback + ffprobe audio OK (http=200)"
+      else
+        fail "HLS LAN playback/ffprobe failed (http=200 codec=${CODEC:-none})"
+      fi
+    else
+      fail "HLS LAN playback failed (http=${play_code})"
+    fi
+
+    UNAUTH_CODE="$(curl -s --connect-timeout 3 -o /dev/null -w '%{http_code}' -X PUT --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/ingest/seg_0.ts" 2>/dev/null || echo 000)"
+    if [[ "$UNAUTH_CODE" == "401" ]]; then
+      ok "Unauthenticated /ingest PUT returned 401"
+    else
+      fail "Unauthenticated /ingest PUT returned $UNAUTH_CODE"
+    fi
   fi
 fi
 

@@ -79,7 +79,10 @@ if [[ "${1:-}" == "--external" ]]; then
         NAT_GW_ID="$(az network vnet subnet list -g "$DEF_RG" --vnet-name "$VNET_NAME" --query "[?name=='homelabrgSubnet'].natGateway.id | [0]" -o tsv 2>/dev/null || true)"
       fi
       EGRESS_PIP="$(az network public-ip list -g "$DEF_RG" --query "[?contains(name, 'EgressPublicIP')].ipAddress | [0]" -o tsv 2>/dev/null || true)"
-      ACI_EGRESS="$(az container exec -g "$DEF_RG" -n "$ACI_NAME" --exec-command "wget -qO- --timeout=5 https://api.ipify.org" 2>/dev/null | tr -d '[:space:]' || true)"
+      # shellcheck disable=SC2016
+      EGRESS_CMD='if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 https://api.ipify.org; elif command -v wget >/dev/null 2>&1; then wget -qO- --timeout=5 https://api.ipify.org; else timeout 5 bash -c "exec 3<>/dev/tcp/api.ipify.org/80 && printf \"GET / HTTP/1.0\r\nHost: api.ipify.org\r\n\r\n\" >&3 && tail -n1 <&3"; fi'
+      EGRESS_B64="$(printf '%s' "$EGRESS_CMD" | base64 | tr -d '\n')"
+      ACI_EGRESS="$(az container exec -g "$DEF_RG" -n "$ACI_NAME" --exec-command "/bin/sh -c A=echo,${EGRESS_B64};B=base64,-d;IFS=,;\$A|\$B|sh" 2>/dev/null | tr -d '[:space:]' || true)"
       EGRESS_PIP_STATE="missing"
       [[ -n "$EGRESS_PIP" ]] && EGRESS_PIP_STATE="present"
       ACI_EGRESS_STATE="empty"
@@ -113,7 +116,7 @@ if [[ "${1:-}" == "--external" ]]; then
       fi
 
       # shellcheck disable=SC2016
-      ORIGIN_CMD='UP=$(awk '\''/\$origin_upstream/,/\}/ { if ($1 == "default") { gsub(/[";]/, "", $2); print $2; exit } }'\'' /etc/nginx/nginx.conf); if [ -z "$UP" ]; then echo missing_stream_conf; else OH=${UP%:*}; OP=${UP##*:}; if ! nslookup "$OH" >/dev/null 2>&1; then echo dns_fail; elif nc -zw3 "$OH" "$OP" >/dev/null 2>&1; then echo ok; else echo timeout; fi; fi'
+      ORIGIN_CMD='UP=$(awk '\''/\$origin_upstream/,/\}/ { if ($1 == "default") { gsub(/[";]/, "", $2); print $2; exit } }'\'' /etc/nginx/nginx.conf); if [ -z "$UP" ]; then echo missing_stream_conf; else OH=${UP%:*}; OP=${UP##*:}; if command -v getent >/dev/null 2>&1; then getent ahostsv4 "$OH" >/dev/null 2>&1 || { echo dns_fail; exit 0; }; elif command -v nslookup >/dev/null 2>&1; then nslookup "$OH" >/dev/null 2>&1 || { echo dns_fail; exit 0; }; fi; if command -v nc >/dev/null 2>&1; then nc -zw3 "$OH" "$OP" >/dev/null 2>&1 && echo ok || echo timeout; elif command -v bash >/dev/null 2>&1; then timeout 3 bash -c "exec 3<>/dev/tcp/$OH/$OP" >/dev/null 2>&1 && echo ok || echo timeout; else echo no_tcp_probe_tool; fi; fi'
       ORIGIN_B64="$(printf '%s' "$ORIGIN_CMD" | base64 | tr -d '\n')"
       ORIGIN_RES="$(az container exec -g "$DEF_RG" -n "$ACI_NAME" --exec-command "/bin/sh -c A=echo,${ORIGIN_B64};B=base64,-d;IFS=,;\$A|\$B|sh" 2>/dev/null | tr -d '[:space:]' || echo exec_fail)"
       if [[ "$ORIGIN_RES" == "ok" ]]; then
@@ -266,15 +269,19 @@ else
 
     if [[ "$STATE" == "Running" ]]; then
       ok "ACI Running"
+      STREAM_CMD='grep -q "stream {" /etc/nginx/nginx.conf && ( (ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | grep -qE "[:.]443[[:space:]]" || grep -q ":01BB " /proc/net/tcp /proc/net/tcp6 2>/dev/null )'
+      STREAM_B64="$(printf '%s' "$STREAM_CMD" | base64 | tr -d '\n')"
       if az container exec --subscription "$FOUND_SUB" -g "$RG" -n "$ACI" --exec-command \
-        "/bin/sh -c 'grep -q \"stream {\" /etc/nginx/nginx.conf && (ss -tln 2>/dev/null || netstat -tln) | grep -qE \"[:.]443[[:space:]]\"'" >/dev/null 2>&1; then
+        "/bin/sh -c A=echo,${STREAM_B64};B=base64,-d;IFS=,;\$A|\$B|sh" >/dev/null 2>&1; then
         ok "ACI nginx stream{} listening on :443"
       else
         fail "ACI missing stream{} or :443 (fault=missing_stream_or_443)"
       fi
 
+      MAIN_EGRESS_CMD='if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 5 https://api.ipify.org >/dev/null 2>&1; elif command -v wget >/dev/null 2>&1; then wget -qO- --timeout=5 https://api.ipify.org >/dev/null 2>&1; else timeout 5 bash -c "exec 3<>/dev/tcp/api.ipify.org/80" >/dev/null 2>&1; fi'
+      MAIN_EGRESS_B64="$(printf '%s' "$MAIN_EGRESS_CMD" | base64 | tr -d '\n')"
       if az container exec --subscription "$FOUND_SUB" -g "$RG" -n "$ACI" --exec-command \
-        "/bin/sh -c 'wget -qO- --timeout=5 https://api.ipify.org >/dev/null 2>&1'" >/dev/null 2>&1; then
+        "/bin/sh -c A=echo,${MAIN_EGRESS_B64};B=base64,-d;IFS=,;\$A|\$B|sh" >/dev/null 2>&1; then
         ok "ACI outbound :443 egress works"
       else
         SNAT_DISABLED=0; NAT_CNT=0; OUT_CNT=0

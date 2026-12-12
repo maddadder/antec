@@ -34,11 +34,11 @@ if [[ "${1:-}" == "--external" ]]; then
   AZ_PIP=""
   if command -v az >/dev/null 2>&1 && az account show >/dev/null 2>&1; then
     DEF_RG="${AZ_RESOURCE_GROUP:-homelabrg-resource-group}"
-    LB_PIP_ID="$(az network lb list -g "$DEF_RG" --query "[0].frontendIpConfigurations[0].publicIpAddress.id" -o tsv 2>/dev/null || true)"
+    LB_PIP_ID="$(az network lb list -g "$DEF_RG" --query "[0].frontendIPConfigurations[0].publicIPAddress.id" -o tsv 2>/dev/null || true)"
     if [[ -n "$LB_PIP_ID" ]]; then
       AZ_PIP="$(az network public-ip show --ids "$LB_PIP_ID" --query "ipAddress" -o tsv 2>/dev/null || true)"
     else
-      AZ_PIP="$(az network public-ip list -g "$DEF_RG" --query "[0].ipAddress" -o tsv 2>/dev/null || true)"
+      AZ_PIP="$(az network public-ip list -g "$DEF_RG" --query "[?!contains(name, 'EgressPublicIP')].ipAddress | [0]" -o tsv 2>/dev/null || true)"
     fi
   fi
 

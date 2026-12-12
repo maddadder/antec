@@ -30,8 +30,10 @@ else
   DEF_RG="${AZ_RESOURCE_GROUP:-homelabrg-resource-group}"
   DEF_ACI="${AZ_ACI_NAME:-homelab-containergroup}"
 
+  SUB_COUNT=0
   while IFS= read -r sub; do
     [[ -z "$sub" ]] && continue
+    SUB_COUNT=$((SUB_COUNT + 1))
     STATE="$(az container show --subscription "$sub" -g "$DEF_RG" -n "$DEF_ACI" --query instanceView.state -o tsv 2>/dev/null || true)"
     if [[ -n "$STATE" ]]; then
       FOUND_SUB="$sub"; RG="$DEF_RG"; ACI="$DEF_ACI"; break
@@ -43,7 +45,11 @@ else
   done < <(az account list --query "[?state=='Enabled'].id" -o tsv 2>/dev/null || true)
 
   if [[ -z "$FOUND_SUB" || -z "$ACI" ]]; then
-    fail "ACI not found in any enabled Azure subscription"
+    if [[ -f terraform/terraform.tfstate ]]; then
+      fail "ACI not found across ${SUB_COUNT} enabled subscription(s) (fault=aci_missing_or_wrong_tenant)"
+    else
+      fail "ACI not found across ${SUB_COUNT} enabled subscription(s) (fault=aci_not_provisioned_or_wrong_tenant)"
+    fi
   else
     PIP_CNT="$(az network public-ip list --subscription "$FOUND_SUB" -g "$RG" --query "length(@)" -o tsv 2>/dev/null || echo 0)"
     LB_NAME="$(az network lb list --subscription "$FOUND_SUB" -g "$RG" --query "[0].name" -o tsv 2>/dev/null || true)"
@@ -162,34 +168,63 @@ else
   if [[ -z "$EP_ADDRS" || -z "$HOST" || -z "$TOKEN" ]]; then
     fail "Missing ready LB endpoints, hls-origin Ingress, or ingest Secret (skipping LAN HLS test)"
   else
+    curl_fault() {
+      local rc="$1" ssl_v="$2"
+      case "$rc" in
+        7)  echo "connect_refused_or_unreachable" ;;
+        28) echo "connect_timeout" ;;
+        35) echo "tls_handshake_failed" ;;
+        60) echo "tls_cert_verify_failed(ssl_verify=${ssl_v})" ;;
+        *)  echo "curl_rc=${rc}(ssl_verify=${ssl_v})" ;;
+      esac
+    }
+
     ffmpeg -v error -f lavfi -i "sine=frequency=440:duration=4" -c:a aac -b:a 128k \
       -f hls -hls_time 2 -hls_list_size 0 -hls_segment_filename "$TMP/seg_%d.ts" "$TMP/index.m3u8"
-    push_code="000"
+    push_code="000"; push_rc=0; push_ssl="0"
     for f in "$TMP"/seg_*.ts "$TMP/index.m3u8"; do
-      push_code="$(curl -sS --connect-timeout 3 -o /dev/null -w '%{http_code}' --resolve "$HOST:443:$INGRESS_IP" -H "Authorization: Bearer $TOKEN" -T "$f" "https://$HOST/ingest/$(basename "$f")" 2>/dev/null || echo 000)"
-      [[ "$push_code" =~ ^20[014]$ ]] || break
+      set +e
+      out="$(curl -sS --connect-timeout 3 -o /dev/null -w '%{http_code} %{ssl_verify_result}' --resolve "$HOST:443:$INGRESS_IP" -H "Authorization: Bearer $TOKEN" -T "$f" "https://$HOST/ingest/$(basename "$f")" 2>/dev/null)"
+      push_rc=$?
+      set -e
+      read -r push_code push_ssl <<<"${out:-000 0}"
+      [[ "$push_rc" -eq 0 && "$push_code" =~ ^20[014]$ ]] || break
     done
-    if [[ "$push_code" =~ ^20[014]$ ]]; then
+    if [[ "$push_rc" -eq 0 && "$push_code" =~ ^20[014]$ ]]; then
       ok "HLS LAN push succeeded (http=${push_code})"
+    elif [[ "$push_code" =~ ^0+$ ]]; then
+      fail "HLS LAN push failed (http=${push_code} fault=$(curl_fault "$push_rc" "$push_ssl"))"
     else
       fail "HLS LAN push failed (http=${push_code})"
     fi
 
-    play_code="$(curl -sS --connect-timeout 3 -o "$TMP/out.ts" -w '%{http_code}' --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/seg_0.ts" 2>/dev/null || echo 000)"
-    if [[ "$play_code" == "200" ]]; then
+    set +e
+    out="$(curl -sS --connect-timeout 3 -o "$TMP/out.ts" -w '%{http_code} %{ssl_verify_result}' --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/seg_0.ts" 2>/dev/null)"
+    play_rc=$?
+    set -e
+    read -r play_code play_ssl <<<"${out:-000 0}"
+    if [[ "$play_rc" -eq 0 && "$play_code" == "200" ]]; then
       CODEC="$(ffprobe -v error -show_entries stream=codec_type -of default=nw=1:nk=1 "$TMP/out.ts" 2>/dev/null | head -n1 || true)"
       if [[ "$CODEC" == "audio" ]]; then
         ok "HLS LAN playback + ffprobe audio OK (http=200)"
       else
         fail "HLS LAN playback/ffprobe failed (http=200 codec=${CODEC:-none})"
       fi
+    elif [[ "$play_code" =~ ^0+$ ]]; then
+      fail "HLS LAN playback failed (http=${play_code} fault=$(curl_fault "$play_rc" "$play_ssl"))"
     else
       fail "HLS LAN playback failed (http=${play_code})"
     fi
 
-    UNAUTH_CODE="$(curl -s --connect-timeout 3 -o /dev/null -w '%{http_code}' -X PUT --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/ingest/seg_0.ts" 2>/dev/null || echo 000)"
-    if [[ "$UNAUTH_CODE" == "401" ]]; then
+    set +e
+    out="$(curl -s --connect-timeout 3 -o /dev/null -w '%{http_code} %{ssl_verify_result}' -X PUT --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/ingest/seg_0.ts" 2>/dev/null)"
+    unauth_rc=$?
+    set -e
+    read -r UNAUTH_CODE unauth_ssl <<<"${out:-000 0}"
+    if [[ "$unauth_rc" -eq 0 && "$UNAUTH_CODE" == "401" ]]; then
       ok "Unauthenticated /ingest PUT returned 401"
+    elif [[ "$UNAUTH_CODE" =~ ^0+$ ]]; then
+      fail "Unauthenticated /ingest PUT failed (http=${UNAUTH_CODE} fault=$(curl_fault "$unauth_rc" "$unauth_ssl"))"
     else
       fail "Unauthenticated /ingest PUT returned $UNAUTH_CODE"
     fi

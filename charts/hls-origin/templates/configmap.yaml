@@ -32,6 +32,7 @@ data:
         keepalive_timeout 65;
         client_max_body_size {{ .Values.ingest.maxBodySize }};
 
+        map_hash_bucket_size 256;
         map $http_authorization $ingest_authorized {
             default 0;
             "Bearer __INGEST_TOKEN__" 1;

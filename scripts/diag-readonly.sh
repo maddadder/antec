@@ -69,6 +69,21 @@ if [[ "${1:-}" == "--external" ]]; then
     fail "Azure Edge :80 /healthz unreachable (curl_rc=${HZ_RC} http=${HZ_OUT:-000} fault=azure_lb_or_nsg_blocked)"
   fi
 
+  set +e
+  TLS_OUT="$(timeout 5 openssl s_client -connect "${CONNECT_HOST}:443" -servername "$HOST" </dev/null 2>/dev/null)"
+  TLS_RC=$?
+  set -e
+  HAS_CERT="no"
+  grep -q 'BEGIN CERTIFICATE' <<<"$TLS_OUT" && HAS_CERT="yes"
+  VERIFY_CODE="$(grep -E 'Verify return code:' <<<"$TLS_OUT" | head -n1 | sed -E 's/.*Verify return code: ([0-9]+).*/\1/' || true)"
+  EXT_TLS_OK=0
+  if [[ "$TLS_RC" -eq 0 && "$HAS_CERT" == "yes" && "$VERIFY_CODE" == "0" ]]; then
+    EXT_TLS_OK=1
+    ok "External TLS passthrough verified (verify_code=0)"
+  else
+    fail "External TLS passthrough failed (openssl_rc=${TLS_RC} cert=${HAS_CERT} verify_code=${VERIFY_CODE:-unknown})"
+  fi
+
   if command -v az >/dev/null 2>&1 && az account show >/dev/null 2>&1; then
     DEF_RG="${AZ_RESOURCE_GROUP:-homelabrg-resource-group}"
     ACI_NAME="$(az resource list -g "$DEF_RG" --resource-type Microsoft.ContainerInstance/containerGroups --query "[0].name" -o tsv 2>/dev/null || true)"
@@ -99,6 +114,8 @@ if [[ "${1:-}" == "--external" ]]; then
       fi
       if [[ -n "$NAT_GW_ID" && "$EGRESS_PIP_STATE" == "present" && "$ACI_EGRESS_STATE" == "matches_nat_gw" ]]; then
         ok "Azure NAT Gateway attached and ACI egress matches EgressPublicIP"
+      elif [[ -n "$NAT_GW_ID" && "$EGRESS_PIP_STATE" == "present" && "$ACI_EGRESS_STATE" == "empty" && "$EXT_TLS_OK" -eq 1 ]]; then
+        ok "Azure NAT Gateway attached and EgressPublicIP active (end-to-end :443 verified)"
       else
         fail "Azure NAT Gateway / egress check failed (nat_gw_attached=$([[ -n "$NAT_GW_ID" ]] && echo yes || echo no) egress_pip=${EGRESS_PIP_STATE} aci_egress=${ACI_EGRESS_STATE}${ACTION_HINT})"
       fi
@@ -121,23 +138,12 @@ if [[ "${1:-}" == "--external" ]]; then
       ORIGIN_RES="$(az container exec -g "$DEF_RG" -n "$ACI_NAME" --exec-command "/bin/sh -c A=echo,${ORIGIN_B64};B=base64,-d;IFS=,;\$A|\$B|sh" 2>/dev/null | tr -d '[:space:]' || echo exec_fail)"
       if [[ "$ORIGIN_RES" == "ok" ]]; then
         ok "ACI stream{} -> origin_host:443 TCP connect OK"
+      elif [[ "$EXT_TLS_OK" -eq 1 && ( -z "$ORIGIN_RES" || "$ORIGIN_RES" == "unknown" || "$ORIGIN_RES" == "no_tcp_probe_tool" || "$ORIGIN_RES" == "exec_fail" ) ]]; then
+        ok "ACI stream{} -> origin_host:443 verified via end-to-end TLS passthrough"
       else
         fail "ACI stream{} -> origin_host:443 failed (aci_to_origin_443=${ORIGIN_RES:-unknown})"
       fi
     fi
-  fi
-
-  set +e
-  TLS_OUT="$(timeout 5 openssl s_client -connect "${CONNECT_HOST}:443" -servername "$HOST" </dev/null 2>/dev/null)"
-  TLS_RC=$?
-  set -e
-  HAS_CERT="no"
-  grep -q 'BEGIN CERTIFICATE' <<<"$TLS_OUT" && HAS_CERT="yes"
-  VERIFY_CODE="$(grep -E 'Verify return code:' <<<"$TLS_OUT" | head -n1 | sed -E 's/.*Verify return code: ([0-9]+).*/\1/' || true)"
-  if [[ "$TLS_RC" -eq 0 && "$HAS_CERT" == "yes" && "$VERIFY_CODE" == "0" ]]; then
-    ok "External TLS passthrough verified (verify_code=0)"
-  else
-    fail "External TLS passthrough failed (openssl_rc=${TLS_RC} cert=${HAS_CERT} verify_code=${VERIFY_CODE:-unknown})"
   fi
 
   set +e

@@ -217,7 +217,7 @@ Every step below includes the exact command and the verification check that prov
 
 ## Mixxx Outbound HLS Push Contract (`hls-origin`)
 
-`hls-origin` (`https://stream.dankapps.app` by default) accepts **outbound HTTPS pushes from Mixxx** and serves **public CORS-enabled HLS playback** without any inbound port-forwarding to the DJ PC.
+`hls-origin` (`https://stream.dankapps.app` by default) accepts **outbound HTTPS pushes from Mixxx** and serves **public CORS-enabled HLS playback** without any inbound port-forwarding to the DJ PC. For the audio-host setup (`ingest_token`, `NOSTR_STREAM_INGEST_URL` in `.env`, `start_dj.sh --stream-start` / `--stream-stop`), see `../mixxx-copilot/README.md` and `../mixxx-copilot/NOSTR_STREAM.md`.
 
 ### Authentication & Limits
 - **Header:** `Authorization: Bearer <INGEST_TOKEN>` (read from `hls-origin-ingest-auth` secret key `token`). Missing or invalid tokens return `401 Unauthorized`.

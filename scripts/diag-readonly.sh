@@ -80,10 +80,24 @@ if [[ "${1:-}" == "--external" ]]; then
       fi
       EGRESS_PIP="$(az network public-ip list -g "$DEF_RG" --query "[?contains(name, 'EgressPublicIP')].ipAddress | [0]" -o tsv 2>/dev/null || true)"
       ACI_EGRESS="$(az container exec -g "$DEF_RG" -n "$ACI_NAME" --exec-command "wget -qO- --timeout=5 https://api.ipify.org" 2>/dev/null | tr -d '[:space:]' || true)"
-      if [[ -n "$NAT_GW_ID" && -n "$EGRESS_PIP" && "$ACI_EGRESS" == "$EGRESS_PIP" ]]; then
+      EGRESS_PIP_STATE="missing"
+      [[ -n "$EGRESS_PIP" ]] && EGRESS_PIP_STATE="present"
+      ACI_EGRESS_STATE="empty"
+      ACTION_HINT=""
+      if [[ "$ACI_EGRESS" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        if [[ -n "$EGRESS_PIP" && "$ACI_EGRESS" == "$EGRESS_PIP" ]]; then
+          ACI_EGRESS_STATE="matches_nat_gw"
+        else
+          ACI_EGRESS_STATE="valid_ip_mismatch"
+          ACTION_HINT=" action=replace_aci_container_group"
+        fi
+      elif [[ -n "$ACI_EGRESS" ]]; then
+        ACI_EGRESS_STATE="non_ip_output"
+      fi
+      if [[ -n "$NAT_GW_ID" && "$EGRESS_PIP_STATE" == "present" && "$ACI_EGRESS_STATE" == "matches_nat_gw" ]]; then
         ok "Azure NAT Gateway attached and ACI egress matches EgressPublicIP"
       else
-        fail "Azure NAT Gateway / egress check failed (nat_gw_attached=$([[ -n "$NAT_GW_ID" ]] && echo yes || echo no) egress_matches_nat_gw=$([[ -n "$EGRESS_PIP" && "$ACI_EGRESS" == "$EGRESS_PIP" ]] && echo yes || echo no) action=restart_aci_if_nat_gw_recently_attached)"
+        fail "Azure NAT Gateway / egress check failed (nat_gw_attached=$([[ -n "$NAT_GW_ID" ]] && echo yes || echo no) egress_pip=${EGRESS_PIP_STATE} aci_egress=${ACI_EGRESS_STATE}${ACTION_HINT})"
       fi
 
       ACI_PRIV_IP="$(az container show -g "$DEF_RG" -n "$ACI_NAME" --query "ipAddress.ip" -o tsv 2>/dev/null || true)"

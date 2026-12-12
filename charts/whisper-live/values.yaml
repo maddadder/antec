@@ -8,7 +8,7 @@ image:
   repository: 192.168.8.103:32000/whisperlive-gpu
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
-  tag: "1.0.37"
+  tag: "1.0.38"
 
 imagePullSecrets: []
 nameOverride: ""

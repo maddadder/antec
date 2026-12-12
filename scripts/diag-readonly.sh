@@ -95,7 +95,25 @@ else
   fi
 fi
 
-# 2. MicroK8s Origin: hls-origin Ready (+ redacted waiting/termination reason & last error line)
+# 2. MicroK8s Origin: Drift check + hls-origin Ready (+ redacted waiting/termination reason & last error line)
+LIVE_CM="$(kubectl get configmap hls-origin-nginx-conf -n default -o jsonpath='{.data.nginx\.conf\.template}' 2>/dev/null || true)"
+LIVE_CMD="$(kubectl get deploy hls-origin -n default -o jsonpath='{.spec.template.spec.containers[0].command}' 2>/dev/null || true)"
+LIVE_ACC="$(kubectl get ingress hls-origin -n default -o jsonpath='{.metadata.annotations.nginx\.ingress\.kubernetes\.io/enable-access-log}' 2>/dev/null || true)"
+
+if [[ -z "$LIVE_CM" || -z "$LIVE_CMD" ]]; then
+  fail "hls-origin ConfigMap or Deployment not found in cluster (run helm upgrade --install hls-origin)"
+elif ! grep -q 'map_hash_bucket_size' <<<"$LIVE_CM" || ! grep -q '\-e /dev/stderr' <<<"$LIVE_CMD"; then
+  fail "Cluster drift: live hls-origin is stale (missing map_hash_bucket_size or -e /dev/stderr; run helm upgrade hls-origin)"
+else
+  ok "Cluster hls-origin manifests match hardened chart"
+fi
+
+if [[ "$LIVE_ACC" == "false" ]]; then
+  ok "hls-origin Ingress access-log disabled"
+else
+  fail "Cluster drift: hls-origin Ingress missing enable-access-log=false (run helm upgrade hls-origin)"
+fi
+
 READY="$(kubectl get deploy hls-origin -n default -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo 0)"
 if [[ "${READY:-0}" -ge 1 ]]; then
   ok "hls-origin Ready"

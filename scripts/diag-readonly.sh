@@ -105,28 +105,48 @@ else
   ACI=""
   STATE=""
   DEF_RG="${AZ_RESOURCE_GROUP:-homelabrg-resource-group}"
-  DEF_ACI="${AZ_ACI_NAME:-homelab-containergroup}"
+  TF_SUB=""
+  TF_RG=""
+  if [[ -f terraform/terraform.tfstate ]]; then
+    TF_PATH="$(jq -r '.. | .id? // empty' terraform/terraform.tfstate 2>/dev/null | grep -oE '/subscriptions/[^/]+/resourceGroups/[^/]+' | head -n1 || true)"
+    TF_SUB="$(cut -d/ -f3 <<<"$TF_PATH")"
+    TF_RG="$(cut -d/ -f5 <<<"$TF_PATH")"
+  fi
+
+  ENABLED_SUBS="$(az account list --query "[?state=='Enabled'].id" -o tsv 2>/dev/null || true)"
+  if [[ -n "$TF_SUB" && -n "$TF_RG" ]] && grep -Fxq "$TF_SUB" <<<"$ENABLED_SUBS"; then
+    ACI="$(az resource list --subscription "$TF_SUB" -g "$TF_RG" --resource-type Microsoft.ContainerInstance/containerGroups --query "[0].name" -o tsv 2>/dev/null || true)"
+    if [[ -n "$ACI" ]]; then
+      FOUND_SUB="$TF_SUB"; RG="$TF_RG"
+    fi
+  fi
 
   SUB_COUNT=0
   while IFS= read -r sub; do
     [[ -z "$sub" ]] && continue
     SUB_COUNT=$((SUB_COUNT + 1))
-    STATE="$(az container show --subscription "$sub" -g "$DEF_RG" -n "$DEF_ACI" --query instanceView.state -o tsv 2>/dev/null || true)"
-    if [[ -n "$STATE" ]]; then
-      FOUND_SUB="$sub"; RG="$DEF_RG"; ACI="$DEF_ACI"; break
-    fi
-    IFS=$'\t' read -r RG ACI STATE < <(az container list --subscription "$sub" --query "[0].[resourceGroup,name,instanceView.state]" -o tsv 2>/dev/null || true)
+    [[ -n "$ACI" ]] && continue
+    ACI="$(az resource list --subscription "$sub" -g "$DEF_RG" --resource-type Microsoft.ContainerInstance/containerGroups --query "[0].name" -o tsv 2>/dev/null || true)"
     if [[ -n "$ACI" ]]; then
-      FOUND_SUB="$sub"; break
+      FOUND_SUB="$sub"; RG="$DEF_RG"; continue
     fi
-  done < <(az account list --query "[?state=='Enabled'].id" -o tsv 2>/dev/null || true)
+    IFS=$'\t' read -r RG ACI < <(az resource list --subscription "$sub" --resource-type Microsoft.ContainerInstance/containerGroups --query "[0].[resourceGroup,name]" -o tsv 2>/dev/null || true)
+    if [[ -n "$ACI" ]]; then
+      FOUND_SUB="$sub"; continue
+    fi
+    IFS=$'\t' read -r RG ACI < <(az container list --subscription "$sub" --query "[0].[resourceGroup,name]" -o tsv 2>/dev/null || true)
+    if [[ -n "$ACI" ]]; then
+      FOUND_SUB="$sub"; continue
+    fi
+  done <<<"$ENABLED_SUBS"
+
+  if [[ -n "$FOUND_SUB" && -n "$RG" && -n "$ACI" ]]; then
+    STATE="$(az container show --subscription "$FOUND_SUB" -g "$RG" -n "$ACI" --query "instanceView.state || containers[0].instanceView.currentState.state || provisioningState" -o tsv 2>/dev/null || true)"
+  fi
 
   if [[ -z "$FOUND_SUB" || -z "$ACI" ]]; then
     if [[ -f terraform/terraform.tfstate ]]; then
-      TF_PATH="$(jq -r '.. | .id? // empty' terraform/terraform.tfstate 2>/dev/null | grep -oE '/subscriptions/[^/]+/resourceGroups/[^/]+' | head -n1 || true)"
-      TF_SUB="$(cut -d/ -f3 <<<"$TF_PATH")"
-      TF_RG="$(cut -d/ -f5 <<<"$TF_PATH")"
-      if [[ -n "$TF_SUB" ]] && ! az account list --query "[?state=='Enabled'].id" -o tsv 2>/dev/null | grep -Fxq "$TF_SUB"; then
+      if [[ -n "$TF_SUB" ]] && ! grep -Fxq "$TF_SUB" <<<"$ENABLED_SUBS"; then
         fail "ACI not found across ${SUB_COUNT} enabled subscription(s) (fault=az_cli_wrong_subscription_or_tenant)"
       elif [[ -n "$TF_SUB" && -n "$TF_RG" ]]; then
         RG_EXISTS="$(az group exists --subscription "$TF_SUB" -n "$TF_RG" 2>/dev/null || echo false)"

@@ -5,6 +5,12 @@ image:
   tag: "1.27.3-alpine"
   pullPolicy: IfNotPresent
 
+nginx:
+  workerProcesses: 1
+
+ipv6:
+  enabled: false
+
 service:
   type: ClusterIP
   port: 80

@@ -30,7 +30,7 @@ ollamaUrls:
 
 resources:
   limits:
-  nvidia.com/gpu: 1  # GPU requirement
+    nvidia.com/gpu: 1  # GPU requirement
 tika:
   # -- Automatically install Apache Tika to extend Open WebUI
   enabled: true

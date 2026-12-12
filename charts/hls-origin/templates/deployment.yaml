@@ -34,17 +34,18 @@ spec:
             - -c
             - |
               set -eu
+              [ -n "${INGEST_TOKEN:-}" ] || { echo "INGEST_TOKEN is empty" >&2; exit 1; }
               mkdir -p /srv/hls/.tmp /tmp/client_temp /tmp/proxy_temp /tmp/fastcgi_temp /tmp/uwsgi_temp /tmp/scgi_temp
               umask 077
               awk 'BEGIN{t=ENVIRON["INGEST_TOKEN"]} {idx=index($0,"__INGEST_TOKEN__"); if(idx>0){print substr($0,1,idx-1) t substr($0,idx+16)} else print}' /etc/nginx/templates/nginx.conf.template > /tmp/nginx.conf
               # Background pruner keeps /srv/hls bounded to latest {{ .Values.ingest.maxKeepSegments }} segments
               (
                 while true; do
-                  ls -1t /srv/hls/seg_*.ts 2>/dev/null | tail -n +{{ add .Values.ingest.maxKeepSegments 1 }} | xargs -r rm -f
+                  ls -1t /srv/hls/seg_*.ts 2>/dev/null | tail -n +{{ add .Values.ingest.maxKeepSegments 1 }} | xargs -r rm -f || true
                   sleep 10
                 done
               ) &
-              exec nginx -c /tmp/nginx.conf -g 'daemon off;'
+              exec nginx -e /dev/stderr -c /tmp/nginx.conf -g 'daemon off;'
           ports:
             - name: http
               containerPort: 8080

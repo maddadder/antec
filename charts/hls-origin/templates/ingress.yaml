@@ -6,6 +6,7 @@ metadata:
   labels:
     {{- include "hls-origin.labels" . | nindent 4 }}
   annotations:
+    nginx.ingress.kubernetes.io/enable-access-log: "false"
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
     nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
     nginx.ingress.kubernetes.io/proxy-body-size: {{ .Values.ingest.maxBodySize | quote }}

@@ -287,6 +287,7 @@ resource "azurerm_container_group" "homelab_container_group" {
       <<-EOT
       cat <<'EOF' > /etc/nginx/nginx.conf
       worker_processes auto;
+      error_log /dev/stderr crit;
 
       events {
           worker_connections 1024;
@@ -294,6 +295,7 @@ resource "azurerm_container_group" "homelab_container_group" {
 
       http {
           server_tokens off;
+          access_log off;
           include /etc/nginx/mime.types;
           default_type application/octet-stream;
 

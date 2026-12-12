@@ -6,7 +6,7 @@ metadata:
     {{- include "hls-origin.labels" . | nindent 4 }}
 data:
   nginx.conf.template: |
-    worker_processes auto;
+    worker_processes {{ .Values.nginx.workerProcesses | default 1 }};
     pid /tmp/nginx.pid;
 
     events {
@@ -39,7 +39,9 @@ data:
 
         server {
             listen 8080;
+            {{- if .Values.ipv6.enabled }}
             listen [::]:8080;
+            {{- end }}
 
             add_header X-Content-Type-Options "nosniff" always;
             add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;

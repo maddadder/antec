@@ -14,6 +14,7 @@ spec:
       labels:
         io.kompose.service: zambonigirl-com-ddns-route53
     spec:
+      automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:

@@ -46,7 +46,12 @@ else
 
   if [[ -z "$FOUND_SUB" || -z "$ACI" ]]; then
     if [[ -f terraform/terraform.tfstate ]]; then
-      fail "ACI not found across ${SUB_COUNT} enabled subscription(s) (fault=aci_missing_or_wrong_tenant)"
+      TF_SUB="$(jq -r '.. | .id? // empty' terraform/terraform.tfstate 2>/dev/null | grep -oE '/subscriptions/[^/]+' | head -n1 | cut -d/ -f3 || true)"
+      if [[ -n "$TF_SUB" ]] && ! az account list --query "[?state=='Enabled'].id" -o tsv 2>/dev/null | grep -Fxq "$TF_SUB"; then
+        fail "ACI not found across ${SUB_COUNT} enabled subscription(s) (fault=az_cli_wrong_subscription_or_tenant)"
+      else
+        fail "ACI not found across ${SUB_COUNT} enabled subscription(s) (fault=aci_missing_in_azure)"
+      fi
     else
       fail "ACI not found across ${SUB_COUNT} enabled subscription(s) (fault=aci_not_provisioned_or_wrong_tenant)"
     fi
@@ -164,6 +169,19 @@ else
 
   HOST="$(kubectl get ingress hls-origin -n default -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || true)"
   TOKEN="$(kubectl get secret hls-origin-ingest-auth -n default -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+
+  FIRST_NODE="${EP_NODES%% *}"
+  NODE_IP=""
+  if [[ -n "$FIRST_NODE" ]]; then
+    NODE_IP="$(kubectl get node "$FIRST_NODE" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null || true)"
+  fi
+  if [[ -n "$HOST" ]] && ! curl -s --connect-timeout 2 -o /dev/null --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/" 2>/dev/null; then
+    if [[ -n "$NODE_IP" && "$NODE_IP" != "$INGRESS_IP" ]] && curl -s --connect-timeout 2 -o /dev/null --resolve "$HOST:443:$NODE_IP" "https://$HOST/" 2>/dev/null; then
+      fail "LoadBalancer :443 unreachable from this host (fault=metallb_vip_unreachable_node_ip_ok)"
+    else
+      fail "LoadBalancer :443 unreachable from this host (fault=lb_and_node_443_unreachable_check_lan_routing_or_host_firewall)"
+    fi
+  fi
 
   if [[ -z "$EP_ADDRS" || -z "$HOST" || -z "$TOKEN" ]]; then
     fail "Missing ready LB endpoints, hls-origin Ingress, or ingest Secret (skipping LAN HLS test)"

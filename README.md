@@ -297,8 +297,12 @@ curl -si http://127.0.0.1:18080/index.m3u8 | grep -qi 'Access-Control-Allow-Orig
 Run this section **only after** `bash scripts/diag-readonly.sh` passes with `fail=0` on the LAN.
 
 1. **Enable the single-IP Azure-outbound-only router rule**:
-   - Forward external TCP `443` on the home router to the MicroK8s MetalLB LoadBalancer VIP on port `443`.
-   - Restrict the firewall/port-forward source IP allowlist to **only** the Azure egress Public IP used by `homelab-containergroup`.
+   - Get the static Azure NAT Gateway egress IP for `homelabrg-subnet`:
+     ```bash
+     az network public-ip list -g homelabrg-resource-group --query "[?contains(name, 'EgressPublicIP')].ipAddress" -o tsv
+     ```
+   - Forward external TCP `443` on the home router (e.g. OPNsense `Firewall -> NAT -> Port Forward`) to the MicroK8s MetalLB LoadBalancer VIP on port `443`.
+   - Restrict the firewall/port-forward source IP allowlist (`Azure_ACI_Egress` alias) to **only** that single `EgressPublicIP`.
 
 2. **Verify external TLS passthrough, `401` auth, and AAC playback over VPN / off-LAN**:
    ```bash
@@ -307,7 +311,9 @@ Run this section **only after** `bash scripts/diag-readonly.sh` passes with `fai
    # Optional: set AZURE_EDGE_IP="<azure-lb-public-ip>" to test via --resolve before DNS propagation.
    ```
    Expected output:
+   - `[PASS] Public DNS resolves to Azure Edge Public IP`
+   - `[PASS] Azure Edge :80 /healthz reachable (LB + NSG + ACI healthy)`
    - `[PASS] External TLS passthrough verified (verify_code=0)` (`openssl s_client` against `:443`)
    - `[PASS] External unauthenticated /ingest PUT returned 401`
    - `[PASS] External HLS playback + ffprobe AAC audio OK (http=200)`
-   - `SUMMARY: pass=3 fail=0`
+   - `SUMMARY: pass=5 fail=0`

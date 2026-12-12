@@ -69,6 +69,46 @@ if [[ "${1:-}" == "--external" ]]; then
     fail "Azure Edge :80 /healthz unreachable (curl_rc=${HZ_RC} http=${HZ_OUT:-000} fault=azure_lb_or_nsg_blocked)"
   fi
 
+  if command -v az >/dev/null 2>&1 && az account show >/dev/null 2>&1; then
+    DEF_RG="${AZ_RESOURCE_GROUP:-homelabrg-resource-group}"
+    ACI_NAME="$(az resource list -g "$DEF_RG" --resource-type Microsoft.ContainerInstance/containerGroups --query "[0].name" -o tsv 2>/dev/null || true)"
+    if [[ -n "$ACI_NAME" ]]; then
+      VNET_NAME="$(az network vnet list -g "$DEF_RG" --query "[0].name" -o tsv 2>/dev/null || true)"
+      NAT_GW_ID=""
+      if [[ -n "$VNET_NAME" ]]; then
+        NAT_GW_ID="$(az network vnet subnet list -g "$DEF_RG" --vnet-name "$VNET_NAME" --query "[?name=='homelabrgSubnet'].natGateway.id | [0]" -o tsv 2>/dev/null || true)"
+      fi
+      EGRESS_PIP="$(az network public-ip list -g "$DEF_RG" --query "[?contains(name, 'EgressPublicIP')].ipAddress | [0]" -o tsv 2>/dev/null || true)"
+      ACI_EGRESS="$(az container exec -g "$DEF_RG" -n "$ACI_NAME" --exec-command "/bin/sh -c 'wget -qO- --timeout=5 https://api.ipify.org'" 2>/dev/null | tr -d '[:space:]' || true)"
+      if [[ -n "$NAT_GW_ID" && -n "$EGRESS_PIP" && "$ACI_EGRESS" == "$EGRESS_PIP" ]]; then
+        ok "Azure NAT Gateway attached and ACI egress matches EgressPublicIP"
+      else
+        fail "Azure NAT Gateway / egress check failed (nat_gw_attached=$([[ -n "$NAT_GW_ID" ]] && echo yes || echo no) egress_matches_nat_gw=$([[ -n "$EGRESS_PIP" && "$ACI_EGRESS" == "$EGRESS_PIP" ]] && echo yes || echo no))"
+      fi
+
+      ACI_PRIV_IP="$(az container show -g "$DEF_RG" -n "$ACI_NAME" --query "ipAddress.ip" -o tsv 2>/dev/null || true)"
+      LB_NAME="$(az network lb list -g "$DEF_RG" --query "[0].name" -o tsv 2>/dev/null || true)"
+      LB_POOL_IPS=""
+      if [[ -n "$LB_NAME" ]]; then
+        LB_POOL_IPS="$(az network lb address-pool list -g "$DEF_RG" --lb-name "$LB_NAME" --query "[].loadBalancerBackendAddresses[].ipAddress" -o tsv 2>/dev/null || true)"
+      fi
+      if [[ -n "$ACI_PRIV_IP" ]] && grep -Fxq "$ACI_PRIV_IP" <<<"$LB_POOL_IPS"; then
+        ok "Azure LB backend pool targets current ACI private IP"
+      else
+        fail "Azure LB backend pool IP mismatch (fault=lb_backend_ip_mismatch_reapply_terraform)"
+      fi
+
+      # shellcheck disable=SC2016
+      ORIGIN_CMD='UP=$(grep -A3 origin_upstream /etc/nginx/nginx.conf | grep default | sed "s/.*default[[:space:]]*//;s/[;\"]//g"); if [ -z "$UP" ]; then echo missing_stream_conf; else OH=${UP%:*}; OP=${UP##*:}; if ! nslookup "$OH" >/dev/null 2>&1; then echo dns_fail; elif nc -zw3 "$OH" "$OP" >/dev/null 2>&1; then echo ok; else echo timeout; fi; fi'
+      ORIGIN_RES="$(az container exec -g "$DEF_RG" -n "$ACI_NAME" --exec-command "/bin/sh -c '$ORIGIN_CMD'" 2>/dev/null | tr -d '[:space:]' || echo exec_fail)"
+      if [[ "$ORIGIN_RES" == "ok" ]]; then
+        ok "ACI stream{} -> origin_host:443 TCP connect OK"
+      else
+        fail "ACI stream{} -> origin_host:443 failed (aci_to_origin_443=${ORIGIN_RES:-unknown})"
+      fi
+    fi
+  fi
+
   set +e
   TLS_OUT="$(timeout 5 openssl s_client -connect "${CONNECT_HOST}:443" -servername "$HOST" </dev/null 2>/dev/null)"
   TLS_RC=$?

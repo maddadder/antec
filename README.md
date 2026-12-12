@@ -125,6 +125,7 @@ Every step below includes the exact command and the verification check that prov
    export ARM_SUBSCRIPTION_ID="YOUR_SUBSCRIPTION_ID"
    export ARM_TENANT_ID="YOUR_TENANT_ID"
    export ARM_CLIENT_SECRET="YOUR_CLIENT_SECRET"
+   # TF_VAR_origin_host must be non-empty so terraform/main.tf generates nginx stream {} on :443.
    export TF_VAR_origin_host="your-ddns-hostname.example"
 
    cd terraform
@@ -133,7 +134,8 @@ Every step below includes the exact command and the verification check that prov
    terraform apply tfplan
    # Verify azurerm_subnet.homelabrg-subnet retains ACI delegation and Microsoft.ContainerInstance/containerGroups is provisioned:
    terraform state list | grep -E 'azurerm_subnet\.homelabrg-subnet|azurerm_container_group\.homelab_container_group'
-   az container show -g homelabrg-resource-group -n homelab-containergroup --query instanceView.state -o tsv
+   ACI_NAME="$(az resource list -g homelabrg-resource-group --resource-type Microsoft.ContainerInstance/containerGroups --query "[0].name" -o tsv)"
+   az container show -g homelabrg-resource-group -n "$ACI_NAME" --query instanceView.state -o tsv
    # Expected: Running (dry-docked in Azure; no home router ports need to be open yet)
    ```
 

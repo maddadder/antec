@@ -142,13 +142,41 @@ Every step below includes the exact command and the verification check that prov
 6. **Align MetalLB `IPAddressPool` to the MicroK8s node `/24` LAN subnet**:
    MetalLB `L2Advertisement` ARP only resolves from LAN clients when the `IPAddressPool` range shares the MicroK8s node's `/24` LAN subnet.
    ```bash
-   # Compare the node InternalIP /24 prefix against the MetalLB IPAddressPool in metallb-system:
-   kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}{"\n"}'
-   kubectl get ipaddresspools.metallb.io -n metallb-system -o yaml
-   # If the pool is in a different /24, patch or reapply the IPAddressPool in metallb-system
-   # to an unused range in the node's /24 LAN subnet (for example, 192.0.2.240-192.0.2.250), then verify:
-   kubectl get svc -n ingress
-   # Expected: EXTERNAL-IP is assigned from the node's /24 LAN subnet
+   # 1. Inspect the node InternalIP /24 prefix and current MetalLB pool/L2Advertisement:
+   NODE_IP="$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')"
+   echo "Node /24 prefix: ${NODE_IP%.*}.0/24"
+   kubectl get ipaddresspools.metallb.io,l2advertisements.metallb.io -n metallb-system -o yaml
+
+   # 2. Update the IPAddressPool (and L2Advertisement) to an unused range in the node's /24 LAN subnet
+   #    (adjust .240-.250 if that range overlaps your router DHCP pool or static hosts):
+   POOL_NAME="$(kubectl get ipaddresspools.metallb.io -n metallb-system -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+   POOL_NAME="${POOL_NAME:-default-addresspool}"
+   METALLB_RANGE="${NODE_IP%.*}.240-${NODE_IP%.*}.250"
+   cat <<EOF | kubectl apply -f -
+   apiVersion: metallb.io/v1beta1
+   kind: IPAddressPool
+   metadata:
+     name: ${POOL_NAME}
+     namespace: metallb-system
+   spec:
+     addresses:
+     - ${METALLB_RANGE}
+   ---
+   apiVersion: metallb.io/v1beta1
+   kind: L2Advertisement
+   metadata:
+     name: default-advertise-all-pools
+     namespace: metallb-system
+   spec:
+     ipAddressPools:
+     - ${POOL_NAME}
+   EOF
+
+   # 3. Verify svc/ingress receives an EXTERNAL-IP inside ${NODE_IP%.*}.0/24:
+   kubectl get svc -n ingress ingress
+   # If EXTERNAL-IP still shows the old out-of-subnet IP, delete the Service and re-run Helm so MetalLB allocates from the new pool:
+   # kubectl delete svc -n ingress ingress
+   # helm upgrade --install leenet-ingress ./charts/leenet-ingress --namespace default --reuse-values -f ./charts/leenet-ingress/values.local.yaml
    ```
 
 7. **Verify LAN Feature Plane & Azure Dry-Dock Readiness (`fail=0` gate)**:

@@ -5,6 +5,34 @@ set -euo pipefail
 # kubectl get ns ingress ingress-nginx --show-labels
 # kubectl label namespace ingress kubernetes.io/metadata.name=ingress --overwrite
 
+# Align MetalLB IPAddressPool + L2Advertisement in metallb-system to an unused range in the node's /24 LAN subnet
+# NODE_IP="$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')"
+# POOL_NAME="$(kubectl get ipaddresspools.metallb.io -n metallb-system -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+# POOL_NAME="${POOL_NAME:-default-addresspool}"
+# METALLB_RANGE="${NODE_IP%.*}.240-${NODE_IP%.*}.250"   # adjust if .240-.250 overlaps router DHCP/static hosts
+# cat <<EOF | kubectl apply -f -
+# apiVersion: metallb.io/v1beta1
+# kind: IPAddressPool
+# metadata:
+#   name: ${POOL_NAME}
+#   namespace: metallb-system
+# spec:
+#   addresses:
+#   - ${METALLB_RANGE}
+# ---
+# apiVersion: metallb.io/v1beta1
+# kind: L2Advertisement
+# metadata:
+#   name: default-advertise-all-pools
+#   namespace: metallb-system
+# spec:
+#   ipAddressPools:
+#   - ${POOL_NAME}
+# EOF
+# If svc/ingress in namespace ingress still holds an old out-of-subnet VIP, recreate it via Helm:
+# kubectl delete svc -n ingress ingress
+# (then run the helm upgrade --install leenet-ingress step below)
+
 # Provision DNS-01 solver secrets once (replace placeholders before running)
 # kubectl create secret generic -n cert-manager route53-secret \
 #   --from-literal=secret-access-key="YOUR_KEY_FROM_AWS"

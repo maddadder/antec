@@ -31,6 +31,22 @@ if [[ "${1:-}" == "--external" ]]; then
   fi
 
   EDGE_IP="${AZURE_EDGE_IP:-}"
+  AZ_PIP=""
+  if command -v az >/dev/null 2>&1 && az account show >/dev/null 2>&1; then
+    DEF_RG="${AZ_RESOURCE_GROUP:-homelabrg-resource-group}"
+    AZ_PIP="$(az network public-ip list -g "$DEF_RG" --query "[0].ipAddress" -o tsv 2>/dev/null || true)"
+  fi
+
+  if [[ -z "$EDGE_IP" && -n "$AZ_PIP" ]]; then
+    DNS_IPS="$(getent ahostsv4 "$HOST" 2>/dev/null | awk '{print $1}' | sort -u || true)"
+    if grep -Fxq "$AZ_PIP" <<<"$DNS_IPS"; then
+      ok "Public DNS resolves to Azure Edge Public IP"
+    else
+      fail "Public DNS does not resolve to Azure Edge Public IP (fault=dns_not_pointing_to_azure_edge; testing via Azure Edge IP)"
+      EDGE_IP="$AZ_PIP"
+    fi
+  fi
+
   RESOLVE_ARGS=()
   CONNECT_HOST="$HOST"
   if [[ -n "$EDGE_IP" ]]; then
@@ -39,14 +55,26 @@ if [[ "${1:-}" == "--external" ]]; then
   fi
 
   set +e
-  TLS_OUT="$(openssl s_client -connect "${CONNECT_HOST}:443" -servername "$HOST" </dev/null 2>/dev/null)"
+  HZ_OUT="$(curl -sS --connect-timeout 5 -o /dev/null -w '%{http_code}' "http://${CONNECT_HOST}:80/healthz" 2>/dev/null)"
+  HZ_RC=$?
+  set -e
+  if [[ "$HZ_RC" -eq 0 && "$HZ_OUT" == "200" ]]; then
+    ok "Azure Edge :80 /healthz reachable (LB + NSG + ACI healthy)"
+  else
+    fail "Azure Edge :80 /healthz unreachable (curl_rc=${HZ_RC} http=${HZ_OUT:-000} fault=azure_lb_or_nsg_blocked)"
+  fi
+
+  set +e
+  TLS_OUT="$(timeout 5 openssl s_client -connect "${CONNECT_HOST}:443" -servername "$HOST" </dev/null 2>/dev/null)"
   TLS_RC=$?
   set -e
+  HAS_CERT="no"
+  grep -q 'BEGIN CERTIFICATE' <<<"$TLS_OUT" && HAS_CERT="yes"
   VERIFY_CODE="$(grep -E 'Verify return code:' <<<"$TLS_OUT" | head -n1 | sed -E 's/.*Verify return code: ([0-9]+).*/\1/' || true)"
-  if [[ "$TLS_RC" -eq 0 && "$VERIFY_CODE" == "0" ]]; then
+  if [[ "$TLS_RC" -eq 0 && "$HAS_CERT" == "yes" && "$VERIFY_CODE" == "0" ]]; then
     ok "External TLS passthrough verified (verify_code=0)"
   else
-    fail "External TLS passthrough failed (openssl_rc=${TLS_RC} verify_code=${VERIFY_CODE:-unknown})"
+    fail "External TLS passthrough failed (openssl_rc=${TLS_RC} cert=${HAS_CERT} verify_code=${VERIFY_CODE:-unknown})"
   fi
 
   set +e

@@ -25,7 +25,8 @@ resource "azurerm_subnet" "homelabrg-subnet" {
   delegation {
     name = "aci-delegation"
     service_delegation {
-      name = "Microsoft.ContainerInstance/containerGroups"
+      name    = "Microsoft.ContainerInstance/containerGroups"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/action"]
     }
   }
 

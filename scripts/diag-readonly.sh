@@ -56,8 +56,13 @@ else
         if [[ "$RG_EXISTS" != "true" ]]; then
           fail "ACI not found in Azure (fault=azure_rg_missing_reapply_terraform)"
         else
+          RG_TYPES="$(az resource list --subscription "$TF_SUB" -g "$TF_RG" --query "[].type" -o tsv 2>/dev/null | sort -u | paste -sd, - || true)"
           RG_RES="$(az resource list --subscription "$TF_SUB" -g "$TF_RG" --query "length(@)" -o tsv 2>/dev/null || echo 0)"
-          fail "ACI not found in Azure RG (fault=azure_rg_present_aci_missing rg_resources=${RG_RES})"
+          ACI_PRESENT="no"
+          if grep -qi 'Microsoft.ContainerInstance/containerGroups' <<<"$RG_TYPES"; then
+            ACI_PRESENT="yes"
+          fi
+          fail "ACI not found in Azure RG (fault=azure_rg_present_aci_missing rg_resources=${RG_RES} aci_type_present=${ACI_PRESENT} types=${RG_TYPES:-none})"
         fi
       else
         fail "ACI not found across ${SUB_COUNT} enabled subscription(s) (fault=aci_missing_in_azure)"
@@ -211,19 +216,33 @@ else
     POOL_CNT="$(kubectl get ipaddresspools.metallb.io -n metallb-system --no-headers 2>/dev/null | wc -l | tr -d ' ')"
     L2_CNT="$(kubectl get l2advertisements.metallb.io -n metallb-system --no-headers 2>/dev/null | wc -l | tr -d ' ')"
     SUBNET_MATCH="unknown"
+    POOL_MISMATCH="unknown"
     if [[ -n "$NODE_IP" ]]; then
       if [[ "${INGRESS_IP%.*}" == "${NODE_IP%.*}" ]]; then
         SUBNET_MATCH="same_24"
       else
         SUBNET_MATCH="different_24"
       fi
+      NODE_PREFIX="${NODE_IP%.*}."
+      POOL_ADDRS="$(kubectl get ipaddresspools.metallb.io -n metallb-system -o json 2>/dev/null | jq -r '.items[]?.spec.addresses[]? // empty' 2>/dev/null || true)"
+      if [[ -n "$POOL_ADDRS" ]]; then
+        if grep -qF "$NODE_PREFIX" <<<"$POOL_ADDRS"; then
+          POOL_MISMATCH="false"
+        else
+          POOL_MISMATCH="true"
+        fi
+      fi
+    fi
+    SUBNET_ACTION=""
+    if [[ "$SUBNET_MATCH" == "different_24" ]]; then
+      SUBNET_ACTION=" action=update_metallb_ipaddresspool_to_node_lan_24_subnet"
     fi
     if [[ -n "$NODE_IP" && "$NODE_IP" != "$INGRESS_IP" ]] && curl -s --connect-timeout 2 -o /dev/null --resolve "$HOST:443:$NODE_IP" "https://$HOST/" 2>/dev/null; then
-      fail "LoadBalancer :443 unreachable from this host (fault=metallb_vip_unreachable_node_ip_ok speaker_running=${SPK_READY} pools=${POOL_CNT} l2adv=${L2_CNT} subnet=${SUBNET_MATCH})"
+      fail "LoadBalancer :443 unreachable from this host (fault=metallb_vip_unreachable_node_ip_ok speaker_running=${SPK_READY} pools=${POOL_CNT} l2adv=${L2_CNT} subnet=${SUBNET_MATCH} pool_cidr_mismatch=${POOL_MISMATCH}${SUBNET_ACTION})"
       TEST_IP="$NODE_IP"
       TEST_TARGET="node_ip_fallback"
     else
-      fail "LoadBalancer :443 unreachable from this host (fault=lb_and_node_443_unreachable speaker_running=${SPK_READY} pools=${POOL_CNT} l2adv=${L2_CNT} subnet=${SUBNET_MATCH})"
+      fail "LoadBalancer :443 unreachable from this host (fault=lb_and_node_443_unreachable speaker_running=${SPK_READY} pools=${POOL_CNT} l2adv=${L2_CNT} subnet=${SUBNET_MATCH} pool_cidr_mismatch=${POOL_MISMATCH}${SUBNET_ACTION})"
     fi
   fi
 

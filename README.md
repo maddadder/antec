@@ -131,9 +131,34 @@ Every step below includes the exact command and the verification check that prov
    terraform init
    terraform plan -out=tfplan
    terraform apply tfplan
-   # Verify edge LB public IP and container state:
-   terraform state list
+   # Verify azurerm_subnet.homelabrg-subnet retains ACI delegation and Microsoft.ContainerInstance/containerGroups is provisioned:
+   terraform state list | grep -E 'azurerm_subnet\.homelabrg-subnet|azurerm_container_group\.homelab_container_group'
+   az container show -g homelabrg-resource-group -n homelab-containergroup --query instanceView.state -o tsv
+   # Expected: Running (dry-docked in Azure; no home router ports need to be open yet)
    ```
+
+6. **Align MetalLB `IPAddressPool` to the MicroK8s node `/24` LAN subnet**:
+   MetalLB `L2Advertisement` ARP only resolves from LAN clients when the `IPAddressPool` range shares the MicroK8s node's `/24` LAN subnet.
+   ```bash
+   # Compare the node InternalIP /24 prefix against the MetalLB IPAddressPool in metallb-system:
+   kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}{"\n"}'
+   kubectl get ipaddresspools.metallb.io -n metallb-system -o yaml
+   # If the pool is in a different /24, patch or reapply the IPAddressPool in metallb-system
+   # to an unused range in the node's /24 LAN subnet (for example, 192.0.2.240-192.0.2.250), then verify:
+   kubectl get svc -n ingress
+   # Expected: EXTERNAL-IP is assigned from the node's /24 LAN subnet
+   ```
+
+7. **Verify LAN Feature Plane & Azure Dry-Dock Readiness (`fail=0` gate)**:
+   Run the read-only, privacy-redacted diagnostic script on the LAN with zero WAN ports opened on the home router:
+   ```bash
+   bash scripts/diag-readonly.sh
+   ```
+   This verifies:
+   - Azure Edge (dry-docked): `Microsoft.ContainerInstance/containerGroups` is `Running` (or lists sanitized provider types via `az resource list --query "[].type"` with `fault=azure_rg_present_aci_missing` if missing), `nginx` `stream {}` is listening on `:443`, and outbound `:443` egress succeeds.
+   - MicroK8s Origin: `hls-origin` ConfigMap/Deployment/Ingress match the hardened chart, pod is Ready, all `cert-manager` Certificates are Ready, and `NetworkPolicy` blocks default-namespace pods from `hls-origin:8080`.
+   - LAN Streaming Path (MetalLB VIP `:443`): TLS handshake succeeds (or flags `fault=metallb_vip_unreachable_node_ip_ok` with `subnet=different_24 pool_cidr_mismatch=true action=update_metallb_ipaddresspool_to_node_lan_24_subnet`), Bearer-authenticated `PUT /ingest` of AAC HLS segments and `index.m3u8` succeeds, unauthenticated `PUT /ingest/seg_0.ts` returns `401`, and `ffprobe` decodes `codec_type=audio` / `codec_name=aac`.
+   - **Gate:** Do not open any home router port-forward or run `--external` until `bash scripts/diag-readonly.sh` prints `SUMMARY: pass=... fail=0`.
 
 ---
 
@@ -261,3 +286,25 @@ test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Authorization: Bearer
 test "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'Authorization: Bearer dummy-test-token' -d '#EXTM3U' http://127.0.0.1:18080/ingest/index.m3u8)" -eq 201
 curl -si http://127.0.0.1:18080/index.m3u8 | grep -qi 'Access-Control-Allow-Origin: \*'
 ```
+
+---
+
+## Post-Cutover External Verification (VPN / Off-LAN)
+
+Run this section **only after** `bash scripts/diag-readonly.sh` passes with `fail=0` on the LAN.
+
+1. **Enable the single-IP Azure-outbound-only router rule**:
+   - Forward external TCP `443` on the home router to the MicroK8s MetalLB LoadBalancer VIP on port `443`.
+   - Restrict the firewall/port-forward source IP allowlist to **only** the Azure egress Public IP used by `homelab-containergroup`.
+
+2. **Verify external TLS passthrough, `401` auth, and AAC playback over VPN / off-LAN**:
+   ```bash
+   # Uses kubectl ingress host if kubeconfig is reachable, or pass ANTEC_PUBLIC_HOST explicitly:
+   ANTEC_PUBLIC_HOST="stream.example.com" bash scripts/diag-readonly.sh --external
+   # Optional: set AZURE_EDGE_IP="<azure-lb-public-ip>" to test via --resolve before DNS propagation.
+   ```
+   Expected output:
+   - `[PASS] External TLS passthrough verified (verify_code=0)` (`openssl s_client` against `:443`)
+   - `[PASS] External unauthenticated /ingest PUT returned 401`
+   - `[PASS] External HLS playback + ffprobe AAC audio OK (http=200)`
+   - `SUMMARY: pass=3 fail=0`

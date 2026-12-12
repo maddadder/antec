@@ -12,9 +12,19 @@ spec:
       labels:
         app: whisper-web-client
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
       - name: whisper-web-client
         image: 192.168.5.50:32000/whisper-web-client:1.0.56
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
         ports:
         - containerPort: 80
         env:

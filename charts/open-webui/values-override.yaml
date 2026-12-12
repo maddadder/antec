@@ -59,3 +59,42 @@ ingress:
   additionalHosts: []
   tls: true
   existingSecret: "dankapps-app-gcloud-dns-tls"
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1001
+  runAsGroup: 1001
+  fsGroup: 1001
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+
+extraResources:
+  - apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: open-webui
+      namespace: default
+    spec:
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: open-webui
+      policyTypes:
+        - Ingress
+      ingress:
+        - from:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: ingress-nginx
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: ingress
+            - podSelector: {}
+          ports:
+            - protocol: TCP
+              port: 8080

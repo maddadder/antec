@@ -52,17 +52,12 @@ spec:
             - name: MAX_CONNECTION_TIME
               value: "57600"
           ports:
-          - containerPort: 9090
-          volumeMounts:
-          - name: models-volume
-            mountPath: /root/.cache/whisper-live
-          resources:
-            limits:
-              nvidia.com/gpu: 1  # GPU requirement
-          ports:
             - name: http
               containerPort: 9090
               protocol: TCP
+          volumeMounts:
+          - name: models-volume
+            mountPath: /root/.cache/whisper-live
           #livenessProbe:
           #  httpGet:
           #    path: /

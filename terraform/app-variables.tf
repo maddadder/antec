@@ -23,7 +23,7 @@ variable "environment" {
 variable "nginx_image" {
   type        = string
   description = "Pinned container image for the edge Nginx reverse proxy"
-  default     = "public.ecr.aws/nginx/nginx:1.27.3-alpine"
+  default     = "docker.io/library/nginx:1.27.3-alpine"
 }
 
 variable "allowed_http_cidrs" {

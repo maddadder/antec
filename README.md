@@ -142,50 +142,14 @@ Every step below includes the exact command and the verification check that prov
 6. **Align MetalLB `IPAddressPool` to the MicroK8s node `/24` LAN subnet**:
    MetalLB `L2Advertisement` ARP only resolves from LAN clients when the `IPAddressPool` range shares the MicroK8s node's `/24` LAN subnet.
    ```bash
-   # 1. Inspect the node InternalIP /24 prefix and current MetalLB pool/L2Advertisement:
-   NODE_IP="$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')"
-   echo "Node /24 prefix: ${NODE_IP%.*}.0/24"
-   kubectl get ipaddresspools.metallb.io,l2advertisements.metallb.io -n metallb-system -o yaml
-
-   # 2. Check that the target sub-range (.240-.250) has no active LAN hosts or DHCP overlap:
-   for i in $(seq 240 250); do
-     ping -c1 -W1 "${NODE_IP%.*}.$i" >/dev/null 2>&1 && echo "IN USE: ${NODE_IP%.*}.$i" || true
-   done
-
-   # 3. Update the IPAddressPool (and L2Advertisement) to an unused range in the node's /24 LAN subnet
-   #    (adjust .240-.250 if any address printed IN USE or overlaps your router DHCP pool):
-   POOL_NAME="$(kubectl get ipaddresspools.metallb.io -n metallb-system -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
-   POOL_NAME="${POOL_NAME:-default-addresspool}"
-   METALLB_RANGE="${NODE_IP%.*}.240-${NODE_IP%.*}.250"
-   cat <<EOF | kubectl apply -f -
-   apiVersion: metallb.io/v1beta1
-   kind: IPAddressPool
-   metadata:
-     name: ${POOL_NAME}
-     namespace: metallb-system
-   spec:
-     addresses:
-     - ${METALLB_RANGE}
-   ---
-   apiVersion: metallb.io/v1beta1
-   kind: L2Advertisement
-   metadata:
-     name: default-advertise-all-pools
-     namespace: metallb-system
-   spec:
-     ipAddressPools:
-     - ${POOL_NAME}
-   EOF
-
-   # 4. Verify svc/ingress (managed by charts/leenet-ingress/templates/LoadBalancer.yaml) receives an EXTERNAL-IP inside ${NODE_IP%.*}.0/24:
-   VIP="$(kubectl get svc -n ingress ingress -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
-   echo "VIP /24: ${VIP%.*}.0/24  Node /24: ${NODE_IP%.*}.0/24"
-   # If VIP /24 != Node /24, delete the stale LoadBalancer Service and re-run Helm so MetalLB allocates from the new pool:
-   if [[ "${VIP%.*}" != "${NODE_IP%.*}" ]]; then
-     kubectl delete svc -n ingress ingress
-     helm upgrade --install leenet-ingress ./charts/leenet-ingress --namespace default --reuse-values -f ./charts/leenet-ingress/values.local.yaml
-     kubectl get svc -n ingress ingress
-   fi
+   kubectl get nodes -o wide
+   kubectl get ipaddresspools.metallb.io -n metallb-system
+   # Set MetalLB to an unused IP range in the node's /24 LAN subnet:
+   microk8s enable metallb:<unused-start-ip>-<unused-end-ip>
+   # If svc/ingress still holds an outdated VIP, delete it and re-run Helm so MetalLB assigns a VIP from the /24 pool:
+   kubectl delete svc -n ingress ingress
+   helm upgrade --install leenet-ingress ./charts/leenet-ingress --namespace default --reuse-values -f ./charts/leenet-ingress/values.local.yaml
+   kubectl get svc -n ingress ingress
    ```
 
 7. **Verify LAN Feature Plane & Azure Dry-Dock Readiness (`fail=0` gate)**:

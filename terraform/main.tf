@@ -290,6 +290,11 @@ resource "azurerm_container_group" "homelab_container_group" {
   os_type             = "Linux"
   restart_policy      = "Always"
 
+  depends_on = [
+    azurerm_subnet_network_security_group_association.homelabrg_delegated,
+    azurerm_subnet_nat_gateway_association.homelabrg_delegated,
+  ]
+
   container {
     name   = local.container_config.name
     image  = local.container_config.image

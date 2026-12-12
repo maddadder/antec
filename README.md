@@ -297,6 +297,11 @@ curl -si http://127.0.0.1:18080/index.m3u8 | grep -qi 'Access-Control-Allow-Orig
 Run this section **only after** `bash scripts/diag-readonly.sh` passes with `fail=0` on the LAN.
 
 1. **Enable the single-IP Azure-outbound-only router rule**:
+   - If the NAT Gateway was attached to an already-running ACI container group, restart ACI once so it picks up `EgressPublicIP`:
+     ```bash
+     ACI_NAME="$(az resource list -g homelabrg-resource-group --resource-type Microsoft.ContainerInstance/containerGroups --query "[0].name" -o tsv)"
+     az container restart -g homelabrg-resource-group -n "$ACI_NAME"
+     ```
    - Get the static Azure NAT Gateway egress IP for `homelabrg-subnet`:
      ```bash
      az network public-ip list -g homelabrg-resource-group --query "[?contains(name, 'EgressPublicIP')].ipAddress" -o tsv
@@ -313,7 +318,10 @@ Run this section **only after** `bash scripts/diag-readonly.sh` passes with `fai
    Expected output:
    - `[PASS] Public DNS resolves to Azure Edge Public IP`
    - `[PASS] Azure Edge :80 /healthz reachable (LB + NSG + ACI healthy)`
+   - `[PASS] Azure NAT Gateway attached and ACI egress matches EgressPublicIP`
+   - `[PASS] Azure LB backend pool targets current ACI private IP`
+   - `[PASS] ACI stream{} -> origin_host:443 TCP connect OK`
    - `[PASS] External TLS passthrough verified (verify_code=0)` (`openssl s_client` against `:443`)
    - `[PASS] External unauthenticated /ingest PUT returned 401`
    - `[PASS] External HLS playback + ffprobe AAC audio OK (http=200)`
-   - `SUMMARY: pass=5 fail=0`
+   - `SUMMARY: pass=8 fail=0`

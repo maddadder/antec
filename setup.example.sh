@@ -5,8 +5,8 @@ set -euo pipefail
 # kubectl get ns ingress ingress-nginx --show-labels
 # kubectl label namespace ingress kubernetes.io/metadata.name=ingress --overwrite
 
-# Align MetalLB IPAddressPool in metallb-system to an unused range in the node's /24 LAN subnet:
-# microk8s enable metallb:<unused-start-ip>-<unused-end-ip>
+# Align MetalLB IPAddressPool in metallb-system to the node's InternalIP (<node-ip>-<node-ip> or an unused /24 LAN IP):
+# kubectl patch ipaddresspool -n metallb-system default-addresspool --type=merge -p '{"spec":{"addresses":["<node-ip>-<node-ip>"]}}'
 # If svc/ingress still holds an outdated VIP, delete it before running helm upgrade below:
 # kubectl delete svc -n ingress ingress
 

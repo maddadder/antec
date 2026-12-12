@@ -144,8 +144,8 @@ Every step below includes the exact command and the verification check that prov
    ```bash
    kubectl get nodes -o wide
    kubectl get ipaddresspools.metallb.io -n metallb-system
-   # Set MetalLB to an unused IP range in the node's /24 LAN subnet:
-   microk8s enable metallb:<unused-start-ip>-<unused-end-ip>
+   # Set the MetalLB pool to the node's InternalIP (<node-ip>-<node-ip> for single-node, or an unused /24 LAN IP):
+   kubectl patch ipaddresspool -n metallb-system default-addresspool --type=merge -p '{"spec":{"addresses":["<node-ip>-<node-ip>"]}}'
    # If svc/ingress still holds an outdated VIP, delete it and re-run Helm so MetalLB assigns a VIP from the /24 pool:
    kubectl delete svc -n ingress ingress
    helm upgrade --install leenet-ingress ./charts/leenet-ingress --namespace default --reuse-values -f ./charts/leenet-ingress/values.local.yaml

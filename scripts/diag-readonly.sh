@@ -79,7 +79,7 @@ if [[ "${1:-}" == "--external" ]]; then
         NAT_GW_ID="$(az network vnet subnet list -g "$DEF_RG" --vnet-name "$VNET_NAME" --query "[?name=='homelabrgSubnet'].natGateway.id | [0]" -o tsv 2>/dev/null || true)"
       fi
       EGRESS_PIP="$(az network public-ip list -g "$DEF_RG" --query "[?contains(name, 'EgressPublicIP')].ipAddress | [0]" -o tsv 2>/dev/null || true)"
-      ACI_EGRESS="$(az container exec -g "$DEF_RG" -n "$ACI_NAME" --exec-command "/bin/sh -c 'wget -qO- --timeout=5 https://api.ipify.org'" 2>/dev/null | tr -d '[:space:]' || true)"
+      ACI_EGRESS="$(az container exec -g "$DEF_RG" -n "$ACI_NAME" --exec-command "wget -qO- --timeout=5 https://api.ipify.org" 2>/dev/null | tr -d '[:space:]' || true)"
       if [[ -n "$NAT_GW_ID" && -n "$EGRESS_PIP" && "$ACI_EGRESS" == "$EGRESS_PIP" ]]; then
         ok "Azure NAT Gateway attached and ACI egress matches EgressPublicIP"
       else
@@ -101,7 +101,7 @@ if [[ "${1:-}" == "--external" ]]; then
       # shellcheck disable=SC2016
       ORIGIN_CMD='UP=$(awk '\''/\$origin_upstream/,/\}/ { if ($1 == "default") { gsub(/[";]/, "", $2); print $2; exit } }'\'' /etc/nginx/nginx.conf); if [ -z "$UP" ]; then echo missing_stream_conf; else OH=${UP%:*}; OP=${UP##*:}; if ! nslookup "$OH" >/dev/null 2>&1; then echo dns_fail; elif nc -zw3 "$OH" "$OP" >/dev/null 2>&1; then echo ok; else echo timeout; fi; fi'
       ORIGIN_B64="$(printf '%s' "$ORIGIN_CMD" | base64 | tr -d '\n')"
-      ORIGIN_RES="$(az container exec -g "$DEF_RG" -n "$ACI_NAME" --exec-command "/bin/sh -c 'echo ${ORIGIN_B64}|base64 -d|sh'" 2>/dev/null | tr -d '[:space:]' || echo exec_fail)"
+      ORIGIN_RES="$(az container exec -g "$DEF_RG" -n "$ACI_NAME" --exec-command "/bin/sh -c A=echo,${ORIGIN_B64};B=base64,-d;IFS=,;\$A|\$B|sh" 2>/dev/null | tr -d '[:space:]' || echo exec_fail)"
       if [[ "$ORIGIN_RES" == "ok" ]]; then
         ok "ACI stream{} -> origin_host:443 TCP connect OK"
       else

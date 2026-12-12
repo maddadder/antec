@@ -288,38 +288,42 @@ else
 
   TEST_IP="$INGRESS_IP"
   TEST_TARGET="lb_vip"
-  if [[ -n "$HOST" ]] && ! curl -s --connect-timeout 2 -o /dev/null --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/" 2>/dev/null; then
-    SPK_READY="$(kubectl get pods -n metallb-system -l component=speaker --no-headers 2>/dev/null | grep -c 'Running' || true)"
-    POOL_CNT="$(kubectl get ipaddresspools.metallb.io -n metallb-system --no-headers 2>/dev/null | wc -l | tr -d ' ')"
-    L2_CNT="$(kubectl get l2advertisements.metallb.io -n metallb-system --no-headers 2>/dev/null | wc -l | tr -d ' ')"
-    SUBNET_MATCH="unknown"
-    POOL_MISMATCH="unknown"
-    if [[ -n "$NODE_IP" ]]; then
-      if [[ "${INGRESS_IP%.*}" == "${NODE_IP%.*}" ]]; then
-        SUBNET_MATCH="same_24"
-      else
-        SUBNET_MATCH="different_24"
-      fi
-      NODE_PREFIX="${NODE_IP%.*}."
-      POOL_ADDRS="$(kubectl get ipaddresspools.metallb.io -n metallb-system -o json 2>/dev/null | jq -r '.items[]?.spec.addresses[]? // empty' 2>/dev/null || true)"
-      if [[ -n "$POOL_ADDRS" ]]; then
-        if grep -qF "$NODE_PREFIX" <<<"$POOL_ADDRS"; then
-          POOL_MISMATCH="false"
+  if [[ -n "$HOST" ]]; then
+    if curl -s --connect-timeout 2 -o /dev/null --resolve "$HOST:443:$INGRESS_IP" "https://$HOST/" 2>/dev/null; then
+      ok "LoadBalancer VIP :443 reachable (TLS handshake OK)"
+    else
+      SPK_READY="$(kubectl get pods -n metallb-system -l component=speaker --no-headers 2>/dev/null | grep -c 'Running' || true)"
+      POOL_CNT="$(kubectl get ipaddresspools.metallb.io -n metallb-system --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+      L2_CNT="$(kubectl get l2advertisements.metallb.io -n metallb-system --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+      SUBNET_MATCH="unknown"
+      POOL_MISMATCH="unknown"
+      if [[ -n "$NODE_IP" ]]; then
+        if [[ "${INGRESS_IP%.*}" == "${NODE_IP%.*}" ]]; then
+          SUBNET_MATCH="same_24"
         else
-          POOL_MISMATCH="true"
+          SUBNET_MATCH="different_24"
+        fi
+        NODE_PREFIX="${NODE_IP%.*}."
+        POOL_ADDRS="$(kubectl get ipaddresspools.metallb.io -n metallb-system -o json 2>/dev/null | jq -r '.items[]?.spec.addresses[]? // empty' 2>/dev/null || true)"
+        if [[ -n "$POOL_ADDRS" ]]; then
+          if grep -qF "$NODE_PREFIX" <<<"$POOL_ADDRS"; then
+            POOL_MISMATCH="false"
+          else
+            POOL_MISMATCH="true"
+          fi
         fi
       fi
-    fi
-    SUBNET_ACTION=""
-    if [[ "$SUBNET_MATCH" == "different_24" ]]; then
-      SUBNET_ACTION=" action=update_metallb_ipaddresspool_to_node_lan_24_subnet"
-    fi
-    if [[ -n "$NODE_IP" && "$NODE_IP" != "$INGRESS_IP" ]] && curl -s --connect-timeout 2 -o /dev/null --resolve "$HOST:443:$NODE_IP" "https://$HOST/" 2>/dev/null; then
-      fail "LoadBalancer :443 unreachable from this host (fault=metallb_vip_unreachable_node_ip_ok speaker_running=${SPK_READY} pools=${POOL_CNT} l2adv=${L2_CNT} subnet=${SUBNET_MATCH} pool_cidr_mismatch=${POOL_MISMATCH}${SUBNET_ACTION})"
-      TEST_IP="$NODE_IP"
-      TEST_TARGET="node_ip_fallback"
-    else
-      fail "LoadBalancer :443 unreachable from this host (fault=lb_and_node_443_unreachable speaker_running=${SPK_READY} pools=${POOL_CNT} l2adv=${L2_CNT} subnet=${SUBNET_MATCH} pool_cidr_mismatch=${POOL_MISMATCH}${SUBNET_ACTION})"
+      SUBNET_ACTION=""
+      if [[ "$SUBNET_MATCH" == "different_24" ]]; then
+        SUBNET_ACTION=" action=update_metallb_ipaddresspool_to_node_lan_24_subnet"
+      fi
+      if [[ -n "$NODE_IP" && "$NODE_IP" != "$INGRESS_IP" ]] && curl -s --connect-timeout 2 -o /dev/null --resolve "$HOST:443:$NODE_IP" "https://$HOST/" 2>/dev/null; then
+        fail "LoadBalancer :443 unreachable from this host (fault=metallb_vip_unreachable_node_ip_ok speaker_running=${SPK_READY} pools=${POOL_CNT} l2adv=${L2_CNT} subnet=${SUBNET_MATCH} pool_cidr_mismatch=${POOL_MISMATCH}${SUBNET_ACTION})"
+        TEST_IP="$NODE_IP"
+        TEST_TARGET="node_ip_fallback"
+      else
+        fail "LoadBalancer :443 unreachable from this host (fault=lb_and_node_443_unreachable speaker_running=${SPK_READY} pools=${POOL_CNT} l2adv=${L2_CNT} subnet=${SUBNET_MATCH} pool_cidr_mismatch=${POOL_MISMATCH}${SUBNET_ACTION})"
+      fi
     fi
   fi
 
@@ -342,7 +346,7 @@ else
     push_code="000"; push_rc=0; push_ssl="0"
     for f in "$TMP"/seg_*.ts "$TMP/index.m3u8"; do
       set +e
-      out="$(curl -sS --connect-timeout 3 -o /dev/null -w '%{http_code} %{ssl_verify_result}' --resolve "$HOST:443:$TEST_IP" -H "Authorization: Bearer $TOKEN" -T "$f" "https://$HOST/ingest/$(basename "$f")" 2>/dev/null)"
+      out="$(curl -sS --connect-timeout 3 -o /dev/null -w '%{http_code} %{ssl_verify_result}' --resolve "$HOST:443:$TEST_IP" -H "Authorization: Bearer ${TOKEN}" -T "$f" "https://$HOST/ingest/$(basename "$f")" 2>/dev/null)"
       push_rc=$?
       set -e
       read -r push_code push_ssl <<<"${out:-000 0}"
@@ -362,11 +366,11 @@ else
     set -e
     read -r play_code play_ssl <<<"${out:-000 0}"
     if [[ "$play_rc" -eq 0 && "$play_code" == "200" ]]; then
-      CODEC="$(ffprobe -v error -show_entries stream=codec_type -of default=nw=1:nk=1 "$TMP/out.ts" 2>/dev/null | head -n1 || true)"
-      if [[ "$CODEC" == "audio" ]]; then
-        ok "HLS LAN playback + ffprobe audio OK (target=${TEST_TARGET} http=200)"
+      PROBE_OUT="$(ffprobe -v error -show_entries stream=codec_type,codec_name -of default=nw=1:nk=1 "$TMP/out.ts" 2>/dev/null || true)"
+      if grep -qx 'aac' <<<"$PROBE_OUT" && grep -qx 'audio' <<<"$PROBE_OUT"; then
+        ok "HLS LAN playback + ffprobe AAC audio OK (target=${TEST_TARGET} http=200)"
       else
-        fail "HLS LAN playback/ffprobe failed (target=${TEST_TARGET} http=200 codec=${CODEC:-none})"
+        fail "HLS LAN playback/ffprobe failed (target=${TEST_TARGET} http=200 codec=$(tr '\n' ',' <<<"$PROBE_OUT" | sed 's/,$//'))"
       fi
     elif [[ "$play_code" =~ ^0+$ ]]; then
       fail "HLS LAN playback failed (target=${TEST_TARGET} http=${play_code} fault=$(curl_fault "$play_rc" "$play_ssl"))"

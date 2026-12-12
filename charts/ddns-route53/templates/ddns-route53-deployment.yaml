@@ -33,16 +33,16 @@ spec:
                 secretKeyRef:
                   key: Route53SecretAccessKey
                   name: {{ .Release.Name }}-auth
-            - name: DDNSR53_ROUTE53_HOSTEDZONEID
+            - name: DDNSR53_HOSTEDZONES_0_ID
               value: {{ required "route53.hostedZoneId is required" .Values.route53.hostedZoneId | quote }}
-            {{- range $idx, $rec := .Values.route53.recordsSet }}
-            - name: DDNSR53_ROUTE53_RECORDSSET_{{ $idx }}_NAME
+            {{ range $idx, $rec := .Values.route53.recordsSet }}
+            - name: DDNSR53_HOSTEDZONES_0_RECORDS_{{ $idx }}_NAME
               value: {{ $rec.name | quote }}
-            - name: DDNSR53_ROUTE53_RECORDSSET_{{ $idx }}_TTL
+            - name: DDNSR53_HOSTEDZONES_0_RECORDS_{{ $idx }}_TTL
               value: {{ $rec.ttl | default "300" | quote }}
-            - name: DDNSR53_ROUTE53_RECORDSSET_{{ $idx }}_TYPE
+            - name: DDNSR53_HOSTEDZONES_0_RECORDS_{{ $idx }}_TYPE
               value: {{ $rec.type | default "A" | quote }}
-            {{- end }}
+            {{ end }}
             - name: LOG_JSON
               value: "false"
             - name: LOG_LEVEL

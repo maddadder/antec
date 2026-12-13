@@ -8,6 +8,8 @@ Host-vs-Sandbox Split (`antec-sandbox`):
 - Run `docker build`, `docker push` (to `localhost:32000` over an encrypted tunnel — zero `insecure-registries` needed), and `--apply` / `diagnose` on the host with ephemeral credentials, then scrub keys and hand back only the redacted `logs/deploy-<ts>.log` for post-deploy verification.
   - Before pushing to `localhost:32000`, open a tunnel in another terminal:
     `kubectl port-forward -n container-registry svc/registry 32000:5000` (or `ssh -N -L 32000:127.0.0.1:32000 <node>`).
+  - `verify_registry_ready` checks `http://localhost:32000/v2/` before `docker push` and aborts if the tunnel is not up.
+  - For `whisper-live`, run `bash ../WhisperLive/setup.sh` first so `models/large-v3-turbo` is downloaded via `huggingface_hub.snapshot_download` before `docker build`.
 
 Kubeconfig Resolution & Permissions:
 - `init_ephemeral_auth` resolves the active kubeconfig in precedence order:
@@ -24,17 +26,27 @@ Kubeconfig Resolution & Permissions:
      - `export KUBECONFIG=/path/to/kubeconfig.yaml` (or colon-separated paths), OR
      - `${HOME}/.kube/config`
    - `export ANTEC_EXPECTED_CONTEXT=microk8s`
-   - `./scripts/deploy.sh diagnose` (captures `helm list -A`, `pods/pvc/ingress/certificate/order/challenge`, warning events, and `llm.example.invalid` TLS/ingress details into `logs/deploy-<ts>.log`).
+   - `./scripts/deploy.sh diagnose` captures into `logs/deploy-<ts>.log`:
+     - `kubectl config current-context`, `helm list -A`, `kubectl get pods,pvc,ingress,certificate,order,challenge -A`, and recent `Warning` events.
+     - `kubectl describe nodes` (capacity, conditions, and GPU `Allocatable` vs `Allocated`).
+     - `container-registry` namespace (`deploy,svc,ingress,pvc,netpol` + redacted `svc,ingress` YAML).
+     - `whisper-live` Deployment/ReplicaSet/pod status summary and a sample `ContainerStatusUnknown`/`Unknown` pod description.
+     - Redacted `helm get values <release> -n default -a` for the 8 app releases.
+     - `llm.example.invalid` / `example-dns-tls` ingress, certificate, public cert SANs (never `tls.key`), and external `openssl s_client` + `curl -sSI` probes.
 
 2. Review dry-run diff, then apply (one service at a time):
-   - Preview all app charts (no cluster mutations):
+   - Preview all app charts (no cluster mutations; fails fast if stale `192.168.8.103` appears in rendered manifests):
      `./scripts/deploy.sh all`
-   - Apply one service (runs local tests/build/push for custom apps or `--skip-build` if already pushed, logs `PREV_REV` & `kubectl diff` summary, backs up SQLite/PVC for stateful charts with path/size, and upgrades with `--wait`):
+   - Apply one service (runs local tests/build/push for custom apps or `--skip-build` if already pushed):
      `./scripts/deploy.sh tnt86-shopstr --apply --skip-build`
      `./scripts/deploy.sh open-webui --apply`
+     - Logs `PREV_REV`, pre-apply `kubectl diff` summary, and `helm upgrade --install --wait`.
+     - Stateful charts (`open-webui`, `tnt86-nostr-rs-relay`, `paintedravendesign-nostr-rs-relay`) run `backup_sqlite_pod`, saving `.sqlite.bak` (path + byte size) and verifying `sqlite3 PRAGMA integrity_check == ok` (aborting the deploy if integrity check fails).
+     - Logs post-deploy `kubectl get pods,certificates,ingress` + `Warning` events (on both success and failure) and runs endpoint verification.
+     - Note: on single-GPU node `aurus`, `open-webui` is pinned to `nvidia.com/gpu: 0` in `charts/open-webui/values-override.yaml` so `whisper-live` holds the single GPU.
    - Override tag or repo path for future upgrades without editing scripts:
      `./scripts/deploy.sh tnt86-shopstr --tag 1.0.18 --repo-dir ~/git/tnt86-shopstr --apply`
-   - Roll back if needed:
+   - Roll back if needed (or set `ANTEC_AUTO_ROLLBACK=1` to auto-rollback on failed upgrade):
      `./scripts/deploy.sh open-webui --rollback <PREV_REV>`
    - Guarded infra (`leenet-ingress`, `hls-origin`) requires explicit opt-in:
      `./scripts/deploy.sh leenet-ingress --apply --guard-confirm`
@@ -48,3 +60,8 @@ Kubeconfig Resolution & Permissions:
      `./scripts/deploy.sh verify`
 
 4. Share `logs/deploy-<ts>.log` (secret-redacted) for post-deploy verification.
+
+CLI Flags & Environment Overrides:
+- Subcommands (`deploy.sh`): `<service>`, `all [--include-guarded]`, `diagnose`, `verify`, `scrub-keys`, `-h|--help`.
+- Per-service flags (`deploy-common.sh`): `--dry-run`, `--apply`, `--tag <ver>`, `--repo-dir <path>`, `--skip-build`, `--allow-dirty`, `--rollback <rev>`, `--verify`, `--diagnose`, `--namespace <ns>`, `--release <name>`, `--expected-context <re>`, `--allow-any-context`, `--reuse-values`, `--no-reuse-values`, `--timeout <dur>`, `--backup-dir <dir>`, `--guard-confirm`.
+- Environment variables: `ANTEC_KUBECONFIG`, `ANTEC_EXPECTED_CONTEXT`, `ANTEC_DOCKER_CONFIG`, `ANTEC_EPHEMERAL_CLEANUP`, `ANTEC_REGISTRY`, `ANTEC_REPO_BASE`, `ANTEC_NAMESPACE`, `ANTEC_TIMEOUT`, `ANTEC_BACKUP_DIR`, `ANTEC_AUTO_ROLLBACK`, `ANTEC_GUARD_CONFIRM`, `ANTEC_LOG_DIR`, `ANTEC_LOG_FILE`, `ANTEC_NO_LOG`.

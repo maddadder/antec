@@ -43,6 +43,11 @@ spec:
         env:
         - name: WS_URL
           value: "ws://whisper-live-service:9090"
+        volumeMounts:
+        - name: nginx-cache
+          mountPath: /var/cache/nginx
+        - name: nginx-run
+          mountPath: /var/run
         resources:
           requests:
             memory: "128Mi"
@@ -50,3 +55,8 @@ spec:
           limits:
             memory: "512Mi"
             cpu: "500m"
+      volumes:
+      - name: nginx-cache
+        emptyDir: {}
+      - name: nginx-run
+        emptyDir: {}

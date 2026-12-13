@@ -59,6 +59,8 @@ extraEnvVars:
     value: "0p3n-w3bu!"
   - name: WEBUI_SECRET_KEY_FILE
     value: /app/backend/data/.webui_secret_key
+  - name: HOME
+    value: /tmp
 
 resources:
   requests:

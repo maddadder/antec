@@ -42,6 +42,7 @@ Step 4 — Roll out services one at a time
   Run one service at a time (add `--skip-build` if you already pushed in Step 3):
     ./scripts/deploy.sh apply tnt86-nostr-rs-relay
     ./scripts/deploy.sh apply paintedravendesign-nostr-rs-relay
+    ./scripts/deploy.sh apply shopstr-postgres
     ./scripts/deploy.sh apply tnt86-shopstr
     ./scripts/deploy.sh apply paintedravendesign-shopstr
     ./scripts/deploy.sh apply whisper-live
@@ -86,6 +87,7 @@ Subcommands (`scripts/deploy.sh`):
 Services:
 - App:     tnt86-nostr-rs-relay
 paintedravendesign-nostr-rs-relay
+shopstr-postgres
 tnt86-shopstr
 paintedravendesign-shopstr
 whisper-live

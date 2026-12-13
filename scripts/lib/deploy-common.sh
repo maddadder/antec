@@ -540,6 +540,9 @@ run_diagnose() {
     log_info "--- kubectl get pods,pvc,ingress,certificate,order,challenge -A ---"
     kubectl get pods,pvc,ingress,certificate,order,challenge -A 2>&1 || true
 
+    log_info "--- Postgres operator & DB services (kubectl get postgresql,svc -A) ---"
+    kubectl get postgresql,svc -A 2>&1 || true
+
     log_info "--- Non-Running pods in default (describe + logs) ---"
     local bad_pods bad_pod
     bad_pods="$(kubectl get pods -n default --no-headers 2>/dev/null | awk '$3 != "Running" && $3 != "Completed" {print $1}' || true)"

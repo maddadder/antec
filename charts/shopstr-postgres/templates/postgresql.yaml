@@ -1,0 +1,17 @@
+apiVersion: acid.zalan.do/v1
+kind: postgresql
+metadata:
+  name: shopstr-pg
+spec:
+  teamId: "shopstr"
+  volume:
+    size: 5Gi
+  numberOfInstances: 1
+  users:
+    tnt86_shopstr: []
+    paintedravendesign_shopstr: []
+  databases:
+    tnt86_shopstr: tnt86_shopstr
+    paintedravendesign_shopstr: paintedravendesign_shopstr
+  postgresql:
+    version: "16"

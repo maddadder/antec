@@ -54,7 +54,7 @@ redact_log_stream() {
     -e 's/(ghp_|github_pat_|sk-)[A-Za-z0-9_-]{12,}/[REDACTED_TOKEN]/g' \
     -e 's/nsec1[0-9a-z]{20,}/[REDACTED_NSEC]/g' \
     -e 's/(https?:\/\/)[^:@\/[:space:]]+:[^@\/[:space:]]+@/\1[REDACTED]@/g' \
-    -e 's/([A-Za-z0-9_.-]*([Pp]assword|[Pp]asswd|[Ss]ecret|[Tt]oken|[Pp]rivate[-_]?[Kk]ey|[Aa]ccess[-_]?[Kk]ey|[Aa]pi[-_]?[Kk]ey|[Cc]redential|[Vv]apid|client-key-data|client-certificate-data|certificate-authority-data)[A-Za-z0-9_.-]*)([[:space:]]*[:=][[:space:]]*)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+)/\1\3[REDACTED]/g' \
+    -e 's/([A-Za-z0-9_.-]*(password|passwd|secret|token|private[-_]?key|access[-_]?key|api[-_]?key|credential|vapid|client-key-data|client-certificate-data|certificate-authority-data)[A-Za-z0-9_.-]*)([[:space:]]*[:=][[:space:]]*)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+)/\1\3[REDACTED]/Ig' \
     -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\[REDACTED_PRIVATE_KEY]'
 }
 

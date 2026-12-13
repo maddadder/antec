@@ -289,7 +289,8 @@ run_release() {
   run_all_services --dry-run
 
   if [[ "${apply_mode}" == "1" ]]; then
-    log_info "=== Release Step 3/4: apply non-guarded services ==="
+    export ANTEC_AUTO_ROLLBACK="${ANTEC_AUTO_ROLLBACK:-1}"
+    log_info "=== Release Step 3/4: apply non-guarded services (auto-rollback=${ANTEC_AUTO_ROLLBACK}) ==="
     if command -v helm >/dev/null 2>&1 && check_cluster_reachable; then
       local pending_list rel last_ok
       pending_list="$(helm list -n default -a --pending -o json 2>/dev/null | jq -r '.[].name // empty' || true)"
@@ -305,13 +306,21 @@ run_release() {
     fi
 
     local svc
+    local -a failed_services=()
     for svc in "${APP_SERVICES[@]}"; do
       log_info "=== Applying ${svc} ==="
-      "${DEPLOY_DIR}/${svc}.sh" --apply "${extra_args[@]}"
+      if ! "${DEPLOY_DIR}/${svc}.sh" --apply "${extra_args[@]}"; then
+        log_err "Service apply/verify failed: ${svc} (continuing remaining services)"
+        failed_services+=("${svc}")
+      fi
     done
 
     log_info "=== Release Step 4/4: verify ==="
-    run_verify_all
+    local verify_rc=0
+    run_verify_all || verify_rc=$?
+    if [[ "${#failed_services[@]}" -gt 0 || "${verify_rc}" -ne 0 ]]; then
+      die "Release finished with failures (apply/verify failed services: ${failed_services[*]:-none}; verify_rc=${verify_rc})"
+    fi
   else
     log_info "=== Release dry-run mode (skipping apply; running non-fatal external verify) ==="
     run_verify_all || log_warn "External verify reported failures during dry-run"

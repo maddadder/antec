@@ -74,7 +74,9 @@ init_deploy_log() {
     export ANTEC_LOG_ACTIVE=1
     ANTEC_LOG_OWNER=1
     exec > >(tee >(redact_log_stream >> "${ANTEC_LOG_FILE}")) 2>&1
-    log_info "Logging (secret-redacted) to ${ANTEC_LOG_FILE}"
+    local git_sha
+    git_sha="$(git -C "${ANTEC_ROOT}" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+    log_info "Logging (secret-redacted) to ${ANTEC_LOG_FILE} (antec@${git_sha})"
   fi
 }
 
@@ -319,15 +321,17 @@ verify_registry_ready() {
 check_manifest_contracts() {
   local rendered="$1"
   local repo_dir="${2:-}"
+  local target_tag="${3:-}"
   command -v python3 >/dev/null 2>&1 || return 0
 
-  ANTEC_RENDERED_MANIFEST="${rendered}" python3 - "${SVC_NAME}" "${repo_dir}" <<'PY'
+  ANTEC_RENDERED_MANIFEST="${rendered}" python3 - "${SVC_NAME}" "${repo_dir}" "${target_tag}" <<'PY'
 import os
 import re
 import sys
 
 svc_name = sys.argv[1]
 repo_dir = sys.argv[2]
+target_tag = sys.argv[3]
 raw = os.environ.get("ANTEC_RENDERED_MANIFEST", "")
 
 workload_kinds = {"Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod"}
@@ -380,9 +384,15 @@ if repo_dir and os.path.isdir(repo_dir):
     if os.path.isfile(db_file):
         with open(db_file, "r", encoding="utf-8", errors="replace") as fh:
             if "DATABASE_URL" in fh.read() and not has_db_env_or_envfrom:
-                warnings.append(
-                    f"{svc_name}: app references DATABASE_URL in utils/db/db-service.ts, but rendered manifest defines no DATABASE_URL or envFrom"
-                )
+                if target_tag == "1.0.16":
+                    print(
+                        f"[INFO]  {svc_name}: pinned to 1.0.16 (1.0.17+ requires DATABASE_URL or envFrom)",
+                        file=sys.stderr,
+                    )
+                else:
+                    errors.append(
+                        f"{svc_name}:{target_tag or 'latest'} requires DATABASE_URL in utils/db/db-service.ts, but rendered manifest defines no DATABASE_URL or envFrom"
+                    )
 
 for w in warnings:
     print(f"[WARN]  {w}", file=sys.stderr)
@@ -562,7 +572,8 @@ deploy_helm_service() {
     die "Stale registry IP 192.168.8.103 found in rendered manifests for ${SVC_NAME}; expected ${ANTEC_REGISTRY:-localhost:32000}"
   fi
 
-  check_manifest_contracts "${rendered}" "${REPO_DIR_OVERRIDE:-${DEFAULT_REPO_DIR}}"
+  local target_tag="${TAG_OVERRIDE:-$(awk '/^appVersion:/ {gsub(/["'\'' ]/, "", $2); print $2}' "${chart_dir}/Chart.yaml")}"
+  check_manifest_contracts "${rendered}" "${REPO_DIR_OVERRIDE:-${DEFAULT_REPO_DIR}}" "${target_tag}"
 
   local cluster_up=0
   if check_cluster_reachable; then
@@ -651,6 +662,13 @@ deploy_helm_service() {
   log_info "Deployment succeeded for ${RELEASE_NAME}"
   log_post_deploy_snapshot
   if [[ -n "${VERIFY_FN}" ]]; then
-    "${VERIFY_FN}"
+    if ! "${VERIFY_FN}"; then
+      log_err "Post-deploy verification failed for ${RELEASE_NAME}"
+      if [[ -n "${prev_rev}" && "${ANTEC_AUTO_ROLLBACK:-0}" == "1" ]]; then
+        log_warn "Auto-rolling back ${RELEASE_NAME} to revision ${prev_rev} after verify failure"
+        helm rollback "${RELEASE_NAME}" "${prev_rev}" -n "${NAMESPACE}" --wait --timeout "${TIMEOUT}" || true
+      fi
+      return 1
+    fi
   fi
 }

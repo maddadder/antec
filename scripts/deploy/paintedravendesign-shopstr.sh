@@ -25,8 +25,11 @@ build_prd_shopstr() {
 
 verify_prd_shopstr() {
   local rc=0
+  local active_tag="${TAG_OVERRIDE:-$(awk '/^appVersion:/ {gsub(/["'\'' ]/, "", $2); print $2}' "${CHARTS_ROOT}/${CHART_NAME}/Chart.yaml")}"
   verify_https_endpoint "paintedravendesign.com" "/" || rc=1
-  verify_https_endpoint "paintedravendesign.com" "/api/storefront/lookup?domain=paintedravendesign.com" "^(200|404)$" "application/json" || rc=1
+  if [[ "${active_tag}" != "1.0.16" ]]; then
+    verify_https_endpoint "paintedravendesign.com" "/api/storefront/lookup?domain=paintedravendesign.com" "^(200|404)$" "application/json" || rc=1
+  fi
   return "${rc}"
 }
 

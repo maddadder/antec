@@ -26,11 +26,14 @@ usage() {
 Usage: $(basename "$0") <command|service> [OPTIONS]
 
 Commands:
-  <service>           Run deploy script for one service (dry-run by default)
-  all                 Run all non-guarded services (add --include-guarded --guard-confirm for infra)
-  diagnose            Capture read-only cluster/cert/ollama TLS snapshot into logs/deploy-<ts>.log
-  verify              Run diag-readonly.sh --external + all endpoint TLS/HTTP/NIP-11/WS checks
-  scrub-keys          Remove/check ephemeral kubeconfig, docker auth, and local secret files
+  plan [all|<service>]  Dry-run preview (helm lint, template, kubectl diff; rejects --apply)
+  apply <service>       Deploy/upgrade one service (forwards --apply; guarded infra needs --guard-confirm)
+  diagnose              Capture read-only cluster/cert/ollama TLS snapshot into logs/deploy-<ts>.log
+  verify                Run diag-readonly.sh --external + all endpoint TLS/HTTP/NIP-11/WS checks
+  scrub-keys            Remove/check ephemeral kubeconfig, docker auth, and local secret files
+
+Legacy aliases (dry-run unless --apply is passed):
+  all [--include-guarded] | <service> [OPTIONS]
 
 Services:
   App:     ${APP_SERVICES[*]}
@@ -47,6 +50,7 @@ run_verify_all() {
   "${DIAG_SCRIPT}" --external stream.example.invalid || failures=$((failures + 1))
 
   local svc
+  # ddns-route53 is a background DNS updater with no external HTTP/TLS/WS endpoint.
   for svc in tnt86-nostr-rs-relay paintedravendesign-nostr-rs-relay tnt86-shopstr paintedravendesign-shopstr whisper-live open-webui mollysocket; do
     "${DEPLOY_DIR}/${svc}.sh" --verify || failures=$((failures + 1))
   done
@@ -117,6 +121,40 @@ run_scrub_keys() {
   fi
 }
 
+run_all_services() {
+  local include_guarded=0
+  local -a forward_args=()
+  local arg
+  for arg in "$@"; do
+    if [[ "${arg}" == "--include-guarded" ]]; then
+      include_guarded=1
+    else
+      forward_args+=("${arg}")
+    fi
+  done
+  local svc
+  for svc in "${APP_SERVICES[@]}"; do
+    log_info "=== ${svc} ==="
+    "${DEPLOY_DIR}/${svc}.sh" "${forward_args[@]}"
+  done
+  if [[ "${include_guarded}" == "1" ]]; then
+    for svc in "${GUARDED_SERVICES[@]}"; do
+      log_info "=== ${svc} (guarded) ==="
+      "${DEPLOY_DIR}/${svc}.sh" "${forward_args[@]}"
+    done
+  fi
+}
+
+has_mutating_or_alt_flag() {
+  local arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --apply|--verify|--diagnose|--rollback) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 [[ $# -ge 1 ]] || { usage; exit 1; }
 TARGET="$1"
 shift
@@ -125,6 +163,32 @@ case "${TARGET}" in
   -h|--help)
     usage
     exit 0
+    ;;
+  plan)
+    [[ $# -ge 1 ]] || die "Usage: $(basename "$0") plan <all|service> [OPTIONS]"
+    plan_target="$1"
+    shift
+    for arg in "$@"; do
+      [[ "${arg}" == "--apply" ]] && die "'plan' is strictly read-only and does not accept --apply (use 'apply <service>' to mutate)"
+    done
+    init_deploy_log
+    if [[ "${plan_target}" == "all" ]]; then
+      run_all_services --dry-run "$@"
+    else
+      script="${DEPLOY_DIR}/${plan_target}.sh"
+      [[ -x "${script}" ]] || die "Unknown service '${plan_target}' (expected ${script})"
+      "${script}" --dry-run "$@"
+    fi
+    ;;
+  apply)
+    [[ $# -ge 1 ]] || die "Usage: $(basename "$0") apply <service> [OPTIONS]"
+    apply_target="$1"
+    shift
+    [[ "${apply_target}" != "all" ]] || die "Refusing bulk 'apply all'; roll out services one at a time with 'apply <service>'"
+    init_deploy_log
+    script="${DEPLOY_DIR}/${apply_target}.sh"
+    [[ -x "${script}" ]] || die "Unknown service '${apply_target}' (expected ${script})"
+    "${script}" --apply "$@"
     ;;
   diagnose|--diagnose)
     init_deploy_log
@@ -139,30 +203,18 @@ case "${TARGET}" in
     ;;
   all)
     init_deploy_log
-    include_guarded=0
-    forward_args=()
-    for arg in "$@"; do
-      if [[ "${arg}" == "--include-guarded" ]]; then
-        include_guarded=1
-      else
-        forward_args+=("${arg}")
-      fi
-    done
-    for svc in "${APP_SERVICES[@]}"; do
-      log_info "=== ${svc} ==="
-      "${DEPLOY_DIR}/${svc}.sh" "${forward_args[@]}"
-    done
-    if [[ "${include_guarded}" == "1" ]]; then
-      for svc in "${GUARDED_SERVICES[@]}"; do
-        log_info "=== ${svc} (guarded) ==="
-        "${DEPLOY_DIR}/${svc}.sh" "${forward_args[@]}"
-      done
+    if ! has_mutating_or_alt_flag "$@"; then
+      log_info "Running 'all' in dry-run mode (prefer 'plan all' for explicit dry-run or 'apply <service>' to mutate)"
     fi
+    run_all_services "$@"
     ;;
   *)
     init_deploy_log
     script="${DEPLOY_DIR}/${TARGET}.sh"
     [[ -x "${script}" ]] || die "Unknown service '${TARGET}' (expected ${script})"
+    if ! has_mutating_or_alt_flag "$@"; then
+      log_info "Running '${TARGET}' in dry-run mode (prefer 'plan ${TARGET}' for explicit dry-run or 'apply ${TARGET}' to mutate)"
+    fi
     "${script}" "$@"
     ;;
 esac

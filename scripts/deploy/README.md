@@ -13,10 +13,10 @@ Step 1 — Set kubeconfig & expected cluster context (on host)
 
 Step 2 — Capture read-only baseline & preview dry-run diffs
   ./scripts/deploy.sh diagnose
-  ./scripts/deploy.sh all
+  ./scripts/deploy.sh plan all
 
   - `diagnose` writes a read-only snapshot into `logs/deploy-<ts>.log` (context, `helm list -A`, `pods/pvc/ingress/certificate/order/challenge`, `Warning` events, `kubectl describe nodes` GPU/conditions, `container-registry` exposure, `whisper-live` pod summary, redacted `helm get values -a`, and `llm.example.invalid` TLS/ingress probes).
-  - `all` lints, templates, checks for stale `192.168.8.103` refs, and runs `kubectl diff` without mutating the cluster.
+  - `plan all` (or `plan <service>`) is strictly read-only (`helm lint`, `helm template`, stale `192.168.8.103` check, and `kubectl diff`; rejects `--apply`).
 
 Step 3 — Open registry tunnel & build/push custom images (skip to Step 4 with --skip-build if already pushed)
   In a separate terminal, open the encrypted loopback tunnel (zero `insecure-registries` needed):
@@ -26,27 +26,27 @@ Step 3 — Open registry tunnel & build/push custom images (skip to Step 4 with 
   Before building `whisper-live`, download the Whisper model:
     bash ../WhisperLive/setup.sh
 
-  Note: `./scripts/deploy.sh <custom-app> --apply` automatically runs repo checks, `docker build`, `verify_registry_ready` (checks `http://localhost:32000/v2/`), and `docker push` before `helm upgrade`. If you prefer to build/push manually first, run:
+  Note: `./scripts/deploy.sh apply <custom-app>` automatically runs repo checks, `docker build`, `verify_registry_ready` (checks `http://localhost:32000/v2/`), and `docker push` before `helm upgrade`. If you prefer to build/push manually first, run:
     docker build --no-cache -t localhost:32000/tnt86-shopstr:1.0.17 ../tnt86-shopstr && docker push localhost:32000/tnt86-shopstr:1.0.17
     docker build --no-cache -t localhost:32000/paintedravendesign-shopstr:1.0.17 ../paintedravendesign-shopstr && docker push localhost:32000/paintedravendesign-shopstr:1.0.17
     docker build --no-cache -t localhost:32000/whisperlive-gpu:1.0.38 ../WhisperLive && docker push localhost:32000/whisperlive-gpu:1.0.38
 
 Step 4 — Roll out services one at a time
   Run one service at a time (add `--skip-build` if you already pushed in Step 3):
-    ./scripts/deploy.sh tnt86-nostr-rs-relay --apply
-    ./scripts/deploy.sh paintedravendesign-nostr-rs-relay --apply
-    ./scripts/deploy.sh tnt86-shopstr --apply
-    ./scripts/deploy.sh paintedravendesign-shopstr --apply
-    ./scripts/deploy.sh whisper-live --apply
-    ./scripts/deploy.sh open-webui --apply
-    ./scripts/deploy.sh mollysocket --apply
-    ./scripts/deploy.sh ddns-route53 --apply --reuse-values
+    ./scripts/deploy.sh apply tnt86-nostr-rs-relay
+    ./scripts/deploy.sh apply paintedravendesign-nostr-rs-relay
+    ./scripts/deploy.sh apply tnt86-shopstr
+    ./scripts/deploy.sh apply paintedravendesign-shopstr
+    ./scripts/deploy.sh apply whisper-live
+    ./scripts/deploy.sh apply open-webui
+    ./scripts/deploy.sh apply mollysocket
+    ./scripts/deploy.sh apply ddns-route53 --reuse-values
 
   Notes for Step 4:
   - Stateful charts (`open-webui`, `tnt86-nostr-rs-relay`, `paintedravendesign-nostr-rs-relay`) back up SQLite to `.sqlite.bak` (path + byte size) and enforce `sqlite3 PRAGMA integrity_check == ok` (aborting the deploy if integrity check fails).
   - On single-GPU node `aurus`, `open-webui` is pinned to `nvidia.com/gpu: 0` in `charts/open-webui/values-override.yaml` so `whisper-live` holds the single GPU.
   - Guarded core infra (`leenet-ingress`, `hls-origin`) is excluded from `all` and requires explicit `--guard-confirm`:
-      ./scripts/deploy.sh leenet-ingress --apply --guard-confirm
+      ./scripts/deploy.sh apply leenet-ingress --guard-confirm
   - To roll back any release:
       ./scripts/deploy.sh <service> --rollback <PREV_REV>
 
@@ -83,6 +83,6 @@ Failure, Backup & Scrubbing Gates:
 - `scrub-keys`: deletes `$ANTEC_KUBECONFIG`, `~/.kube/antec-prod.yaml`, `~/.kube/antec-prod.tmp`, and `$ANTEC_DOCKER_CONFIG`; audits and warns (without deleting) if `~/.kube/config`, `$KUBECONFIG`, `~/.docker/config.json`, `charts/*/values.local.y*ml`, `key.json`, or a dirty git tree remain.
 
 CLI Flags & Environment Variables:
-- Subcommands (`deploy.sh`): `<service>`, `all [--include-guarded]`, `diagnose`, `verify`, `scrub-keys`, `-h|--help`.
+- Subcommands (`deploy.sh`): `plan [all|<service>]`, `apply <service>`, `diagnose`, `verify`, `scrub-keys`, `-h|--help` (legacy: `all [--include-guarded]`, `<service>`).
 - Per-service flags (`deploy-common.sh`): `--dry-run`, `--apply`, `--tag <ver>`, `--repo-dir <path>`, `--skip-build`, `--allow-dirty`, `--rollback <rev>`, `--verify`, `--diagnose`, `--namespace <ns>`, `--release <name>`, `--expected-context <re>`, `--allow-any-context`, `--reuse-values`, `--no-reuse-values`, `--timeout <dur>`, `--backup-dir <dir>`, `--guard-confirm`.
 - Environment variables: `ANTEC_KUBECONFIG`, `ANTEC_EXPECTED_CONTEXT`, `ANTEC_DOCKER_CONFIG`, `ANTEC_EPHEMERAL_CLEANUP`, `ANTEC_REGISTRY`, `ANTEC_REPO_BASE`, `ANTEC_NAMESPACE`, `ANTEC_TIMEOUT`, `ANTEC_BACKUP_DIR`, `ANTEC_AUTO_ROLLBACK`, `ANTEC_GUARD_CONFIRM`, `ANTEC_LOG_DIR`, `ANTEC_LOG_FILE`, `ANTEC_NO_LOG`.

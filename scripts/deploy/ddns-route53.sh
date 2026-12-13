@@ -3,6 +3,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/deploy-common.sh"
 
 SVC_NAME="ddns-route53"
 CHART_NAME="ddns-route53"
+REUSE_VALUES=1
 DRY_RUN_PLACEHOLDER_ARGS=(--set "route53.hostedZoneId=ZDRYRUNPLACEHOLDER")
 
 parse_deploy_args "$@"

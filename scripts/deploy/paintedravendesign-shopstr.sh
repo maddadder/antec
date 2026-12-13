@@ -24,7 +24,10 @@ build_prd_shopstr() {
 }
 
 verify_prd_shopstr() {
-  verify_https_endpoint "paintedravendesign.com" "/"
+  local rc=0
+  verify_https_endpoint "paintedravendesign.com" "/" || rc=1
+  verify_https_endpoint "paintedravendesign.com" "/api/storefront/lookup?domain=paintedravendesign.com" "^(200|404)$" || rc=1
+  return "${rc}"
 }
 
 BUILD_FN="build_prd_shopstr"

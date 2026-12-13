@@ -302,6 +302,16 @@ verify_ws_upgrade() {
   fi
 }
 
+verify_registry_ready() {
+  local image_repo="$1"
+  local reg="${image_repo%%/*}"
+  if [[ "${reg}" == localhost:* || "${reg}" == 127.0.0.1:* ]]; then
+    if ! curl -sf --max-time 3 "http://${reg}/v2/" >/dev/null 2>&1; then
+      die "Loopback registry http://${reg}/v2/ is not reachable. Start a tunnel first: kubectl port-forward -n container-registry svc/registry 32000:5000 (or ssh -N -L 32000:127.0.0.1:32000 <node>)"
+    fi
+  fi
+}
+
 log_post_deploy_snapshot() {
   log_info "--- Post-deploy snapshot (ns=${NAMESPACE}) ---"
   kubectl get pods,certificates,ingress -n "${NAMESPACE}" -o wide 2>&1 || true
@@ -333,8 +343,9 @@ run_diagnose() {
     log_info "--- Node capacity, conditions & GPU allocation (kubectl describe nodes) ---"
     kubectl describe nodes 2>&1 || true
 
-    log_info "--- Container registry service (container-registry) ---"
-    kubectl get svc -n container-registry -o wide 2>&1 || true
+    log_info "--- Container registry state (container-registry) ---"
+    kubectl get deploy,svc,ingress,pvc,netpol -n container-registry -o wide 2>&1 || true
+    kubectl get svc,ingress -n container-registry -o yaml 2>&1 | redact_log_stream || true
 
     log_info "--- whisper-live Deployment, ReplicaSet & pod status summary ---"
     kubectl get deploy,rs -n default -l app.kubernetes.io/name=whisper-live -o wide 2>&1 || true
@@ -450,7 +461,7 @@ deploy_helm_service() {
   printf '%s\n' "${rendered}" >/dev/null
 
   if printf '%s\n' "${rendered}" | grep -q '192\.168\.8\.103'; then
-    die "Stale registry IP 192.168.8.103 found in rendered manifests for ${SVC_NAME}; expected ${ANTEC_REGISTRY:-192.168.5.50:32000}"
+    die "Stale registry IP 192.168.8.103 found in rendered manifests for ${SVC_NAME}; expected ${ANTEC_REGISTRY:-localhost:32000}"
   fi
 
   local cluster_up=0

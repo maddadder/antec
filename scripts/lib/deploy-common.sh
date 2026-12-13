@@ -403,6 +403,32 @@ if errors:
 PY
 }
 
+check_k8s_refs_exist() {
+  local rendered="$1"
+  command -v python3 >/dev/null 2>&1 || return 0
+  local refs
+  refs="$(ANTEC_RENDERED_MANIFEST="${rendered}" python3 - <<'PY'
+import os, re
+raw = os.environ.get("ANTEC_RENDERED_MANIFEST", "")
+seen = set()
+for m in re.finditer(r"(?m)(secretKeyRef|configMapKeyRef):\s*\n(?:[ \t]+[^\n]+\n){0,3}[ \t]+name:\s*[\"']?([A-Za-z0-9_.-]+)[\"']?", raw):
+    kind = "secret" if m.group(1) == "secretKeyRef" else "configmap"
+    key = (kind, m.group(2))
+    if key not in seen:
+        seen.add(key)
+        print(f"{kind}\t{m.group(2)}")
+PY
+)"
+  [[ -n "${refs}" ]] || return 0
+  local kind name
+  while IFS=$'\t' read -r kind name; do
+    [[ -n "${kind}" && -n "${name}" ]] || continue
+    if ! kubectl get "${kind}" "${name}" -n "${NAMESPACE}" >/dev/null 2>&1; then
+      die "Missing ${kind}/${name} in namespace ${NAMESPACE} (referenced by ${RELEASE_NAME})"
+    fi
+  done <<< "${refs}"
+}
+
 log_post_deploy_snapshot() {
   log_info "--- Post-deploy snapshot (ns=${NAMESPACE}) ---"
   kubectl get pods,certificates,ingress -n "${NAMESPACE}" -o wide 2>&1 || true
@@ -637,6 +663,8 @@ deploy_helm_service() {
   if [[ -n "${STATEFUL_BACKUP_FN}" ]]; then
     "${STATEFUL_BACKUP_FN}"
   fi
+
+  check_k8s_refs_exist "${rendered}"
 
   local upgrade_args=(upgrade --install "${RELEASE_NAME}" "${chart_dir}" -n "${NAMESPACE}" --wait --timeout "${TIMEOUT}")
   if [[ "${REUSE_VALUES}" == "1" ]]; then

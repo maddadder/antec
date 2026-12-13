@@ -57,11 +57,8 @@ ollamaUrls:
 extraEnvVars:
   - name: OPENAI_API_KEY
     value: "0p3n-w3bu!"
-  - name: WEBUI_SECRET_KEY
-    valueFrom:
-      secretKeyRef:
-        name: open-webui-secret
-        key: webui-secret-key
+  - name: WEBUI_SECRET_KEY_FILE
+    value: /app/backend/data/.webui_secret_key
 
 resources:
   requests:

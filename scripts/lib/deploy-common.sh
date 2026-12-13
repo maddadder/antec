@@ -212,9 +212,15 @@ backup_sqlite_pod() {
   log_info "Backing up ${pod}:${container_db_path} -> ${out_file}"
   if kubectl exec -n "${NAMESPACE}" "${pod}" -- sh -c "command -v sqlite3 >/dev/null 2>&1 && sqlite3 '${container_db_path}' '.backup /tmp/antec-backup.db' && cat /tmp/antec-backup.db && rm -f /tmp/antec-backup.db" > "${out_file}" 2>/dev/null; then
     chmod 600 "${out_file}"
-    local sz
+    local sz integrity
     sz="$(stat -c '%s' "${out_file}" 2>/dev/null || wc -c < "${out_file}")"
-    log_info "SQLite backup saved: ${out_file} (${sz} bytes)"
+    if command -v sqlite3 >/dev/null 2>&1; then
+      integrity="$(sqlite3 "${out_file}" "PRAGMA integrity_check;" 2>/dev/null | head -n1 || echo "error")"
+      [[ "${integrity}" == "ok" ]] || die "SQLite backup integrity_check failed for ${out_file}: ${integrity}"
+      log_info "SQLite backup saved: ${out_file} (${sz} bytes, PRAGMA integrity_check=${integrity})"
+    else
+      log_info "SQLite backup saved: ${out_file} (${sz} bytes, local sqlite3 missing for integrity_check)"
+    fi
   else
     log_warn "sqlite3 not in container or DB missing at ${container_db_path}; trying raw tar copy"
     if kubectl exec -n "${NAMESPACE}" "${pod}" -- tar cf - -C "$(dirname "${container_db_path}")" "$(basename "${container_db_path}")" > "${out_file%.sqlite.bak}.tar" 2>/dev/null; then
@@ -312,11 +318,38 @@ run_diagnose() {
     log_info "--- Recent cluster Warning events ---"
     kubectl get events -A --field-selector type=Warning --sort-by='.lastTimestamp' 2>&1 | tail -n 30 || true
 
+    log_info "--- Node capacity, conditions & GPU allocation (kubectl describe nodes) ---"
+    kubectl describe nodes 2>&1 || true
+
+    log_info "--- whisper-live Deployment, ReplicaSet & pod status summary ---"
+    kubectl get deploy,rs -n default -l app.kubernetes.io/name=whisper-live -o wide 2>&1 || true
+    kubectl describe deploy whisper-live -n default 2>&1 || true
+    kubectl get pods -n default -l app.kubernetes.io/name=whisper-live --no-headers 2>&1 | awk '{print $3}' | sort | uniq -c || true
+    local sample_dead_pod
+    sample_dead_pod="$(kubectl get pods -n default -l app.kubernetes.io/name=whisper-live --no-headers 2>/dev/null | awk '$3=="ContainerStatusUnknown" || $3=="Unknown" {print $1; exit}')"
+    if [[ -n "${sample_dead_pod}" ]]; then
+      log_info "--- Sample dead whisper-live pod (${sample_dead_pod}) ---"
+      kubectl describe pod "${sample_dead_pod}" -n default 2>&1 || true
+    fi
+
+    if command -v helm >/dev/null 2>&1; then
+      log_info "--- Live Helm values summary (redacted) ---"
+      local rel
+      for rel in tnt86-nostr-rs-relay paintedravendesign-nostr-rs-relay tnt86-shopstr paintedravendesign-shopstr whisper-live open-webui mollysocket ddns-route53; do
+        if helm status "${rel}" -n default >/dev/null 2>&1; then
+          log_info ">>> helm get values ${rel} -n default -a"
+          helm get values "${rel}" -n default -a 2>&1 | redact_log_stream || true
+        else
+          log_info ">>> helm release ${rel} (ns=default): not installed"
+        fi
+      done
+    fi
+
     log_info "--- ollama.dankapps.app / dankapps-app-gcloud-dns-tls cluster state ---"
     kubectl get ingress -A -o wide 2>&1 | grep -E 'NAMESPACE|ollama|open-webui|dankapps' || true
     kubectl describe ingress open-webui -n default 2>&1 || true
-    kubectl describe certificate dankapps-app-gcloud-dns-tls -A 2>&1 || true
-    kubectl get secret dankapps-app-gcloud-dns-tls -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{"\ttype="}{.type}{"\n"}{end}' 2>&1 || true
+    kubectl describe certificate dankapps-app-gcloud-dns -n default 2>&1 || true
+    kubectl get secret dankapps-app-gcloud-dns-tls -n default -o jsonpath='{.metadata.namespace}{"/"}{.metadata.name}{"\ttype="}{.type}{"\n"}' 2>&1 || true
     local cert_b64
     cert_b64="$(kubectl get secret dankapps-app-gcloud-dns-tls -n default -o jsonpath='{.data.tls\.crt}' 2>/dev/null || true)"
     if [[ -n "${cert_b64}" ]]; then

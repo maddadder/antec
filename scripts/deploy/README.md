@@ -81,6 +81,7 @@ Subcommands (`scripts/deploy.sh`):
 - verify                Run diag-readonly.sh --external + all endpoint TLS/HTTP/NIP-11/WS checks
 - scrub-keys            Remove/check ephemeral kubeconfig, docker auth, and local secret files
 - docs [--check|--write] Verify or regenerate scripts/deploy/README.md from deploy.sh/deploy-common.sh
+- self-test             Run offline negative-path tests for redaction, manifest contracts, and doc-sync
 
 Services:
 - App:     tnt86-nostr-rs-relay

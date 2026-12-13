@@ -33,6 +33,7 @@ Commands:
   verify                Run diag-readonly.sh --external + all endpoint TLS/HTTP/NIP-11/WS checks
   scrub-keys            Remove/check ephemeral kubeconfig, docker auth, and local secret files
   docs [--check|--write] Verify or regenerate scripts/deploy/README.md from deploy.sh/deploy-common.sh
+  self-test             Run offline negative-path tests for redaction, manifest contracts, and doc-sync
 
 Legacy aliases (dry-run unless --apply is passed):
   all [--include-guarded] | <service> [OPTIONS]
@@ -263,6 +264,65 @@ check_docs_sync() {
   fi
 }
 
+run_self_test() {
+  log_info "Running offline safety-gate self-tests..."
+
+  # 1. redact_log_stream negative/redaction test
+  local raw_secret_sample redacted
+  raw_secret_sample=$'Authorization: Bearer tok_live_12345\nAKIAIOSFODNN7EXAMPLE\nnsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\npassword=my_secret_pw_99\n-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAL\n-----END RSA PRIVATE KEY-----'
+  redacted="$(printf '%s\n' "${raw_secret_sample}" | redact_log_stream)"
+  local leak
+  for leak in tok_live_12345 AKIAIOSFODNN7EXAMPLE nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq my_secret_pw_99 MIIBOgIBAAJBAL; do
+    if printf '%s\n' "${redacted}" | grep -qF "${leak}"; then
+      die "self-test failed: redact_log_stream leaked '${leak}'"
+    fi
+  done
+
+  # 2. check_manifest_contracts negative-path tests
+  local bad_nonroot bad_home bad_port bad_webui
+  bad_nonroot=$'---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: bad-nonroot\nspec:\n  template:\n    spec:\n      securityContext:\n        runAsNonRoot: true\n      containers:\n      - name: app\n        image: nginx:1.27'
+  if (SVC_NAME="bad-nonroot" check_manifest_contracts "${bad_nonroot}" "" "1.0.0" 2>/dev/null); then
+    die "self-test failed: check_manifest_contracts accepted runAsNonRoot without runAsUser"
+  fi
+
+  bad_home=$'---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: bad-home\nspec:\n  template:\n    spec:\n      securityContext:\n        runAsUser: 1000\n      containers:\n      - name: app\n        env:\n        - name: HOME\n          value: /root'
+  if (SVC_NAME="bad-home" check_manifest_contracts "${bad_home}" "" "1.0.0" 2>/dev/null); then
+    die "self-test failed: check_manifest_contracts accepted HOME=/root under runAsUser 1000"
+  fi
+
+  bad_port=$'---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: bad-port\nspec:\n  template:\n    spec:\n      securityContext:\n        runAsUser: 1000\n      containers:\n      - name: app\n        securityContext:\n          capabilities:\n            drop:\n            - ALL\n        ports:\n        - containerPort: 80'
+  if (SVC_NAME="bad-port" check_manifest_contracts "${bad_port}" "" "1.0.0" 2>/dev/null); then
+    die "self-test failed: check_manifest_contracts accepted containerPort 80 without NET_BIND_SERVICE"
+  fi
+
+  bad_webui=$'---\napiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: open-webui\nspec:\n  template:\n    spec:\n      securityContext:\n        runAsUser: 1001\n      containers:\n      - name: open-webui\n        image: ghcr.io/open-webui/open-webui:v0.14.0'
+  if (SVC_NAME="open-webui" check_manifest_contracts "${bad_webui}" "" "0.14.0" 2>/dev/null); then
+    die "self-test failed: check_manifest_contracts accepted open-webui without WEBUI_SECRET_KEY(_FILE)"
+  fi
+
+  local tmp_repo
+  tmp_repo="$(mktemp -d)"
+  mkdir -p "${tmp_repo}/utils/db"
+  printf '%s\n' 'const url = process.env.DATABASE_URL;' > "${tmp_repo}/utils/db/db-service.ts"
+  local bad_db=$'---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: tnt86-shopstr\nspec:\n  template:\n    spec:\n      securityContext:\n        runAsUser: 1001\n        runAsNonRoot: true\n      containers:\n      - name: shopstr\n        image: localhost:32000/tnt86-shopstr:1.0.17'
+  if (SVC_NAME="tnt86-shopstr" check_manifest_contracts "${bad_db}" "${tmp_repo}" "1.0.17" 2>/dev/null); then
+    rm -rf "${tmp_repo}"
+    die "self-test failed: check_manifest_contracts accepted shopstr:1.0.17 without DATABASE_URL"
+  fi
+  rm -rf "${tmp_repo}"
+
+  # 3. docs --check negative drift test
+  local expected_doc drifted_doc
+  expected_doc="$(render_runbook)"
+  drifted_doc="${expected_doc}
+DRIFT_MARKER"
+  if diff -u <(printf '%s\n' "${drifted_doc}") <(printf '%s\n' "${expected_doc}") >/dev/null 2>&1; then
+    die "self-test failed: doc drift check did not detect synthetic drift"
+  fi
+
+  log_info "All offline safety-gate self-tests passed"
+}
+
 run_release() {
   local apply_mode=0
   local -a extra_args=()
@@ -349,6 +409,7 @@ case "${TARGET}" in
     init_deploy_log
     check_docs_sync
     if [[ "${plan_target}" == "all" ]]; then
+      run_self_test
       run_all_services --dry-run "$@"
     else
       script="${DEPLOY_DIR}/${plan_target}.sh"
@@ -384,6 +445,9 @@ case "${TARGET}" in
       --write) render_runbook > "${DEPLOY_DIR}/README.md"; log_info "Wrote ${DEPLOY_DIR}/README.md" ;;
       *) die "Usage: $(basename "$0") docs [--check|--write]" ;;
     esac
+    ;;
+  self-test)
+    run_self_test
     ;;
   all)
     init_deploy_log

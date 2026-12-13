@@ -26,7 +26,7 @@ build_prd_shopstr() {
 verify_prd_shopstr() {
   local rc=0
   verify_https_endpoint "paintedravendesign.com" "/" || rc=1
-  verify_https_endpoint "paintedravendesign.com" "/api/storefront/lookup?domain=paintedravendesign.com" "^(200|404)$" || rc=1
+  verify_https_endpoint "paintedravendesign.com" "/api/storefront/lookup?domain=paintedravendesign.com" "^(200|404)$" "application/json" || rc=1
   return "${rc}"
 }
 

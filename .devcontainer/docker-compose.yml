@@ -12,9 +12,31 @@ services:
       - antec-network
     # Docker socket is deliberately NOT mounted: build/push images on the host,
     # run helm/kubectl/shellcheck/dry-run validations inside antec-sandbox.
-    # Only mount ~/git/antec (NEVER ~/git/, which also holds private-repos).
+    # Mount ONLY explicit maintainer repos (NEVER ~/git/, which also holds private-repos).
     volumes:
-      - ..:/home/antec/workspace/antec:rw
+      - type: bind
+        source: ..
+        target: /home/antec/workspace/antec
+      - type: bind
+        source: ../../shopstr
+        target: /home/antec/workspace/shopstr
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../../tnt86-shopstr
+        target: /home/antec/workspace/tnt86-shopstr
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../../paintedravendesign-shopstr
+        target: /home/antec/workspace/paintedravendesign-shopstr
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../../WhisperLive
+        target: /home/antec/workspace/WhisperLive
+        bind:
+          create_host_path: false
       - antec-npm-cache:/home/antec/.npm:rw
       - antec-hermes-home:/home/antec/.hermes:rw
     tmpfs:

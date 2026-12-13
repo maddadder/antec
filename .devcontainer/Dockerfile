@@ -1,0 +1,43 @@
+FROM debian:bookworm-slim
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    git \
+    gnupg \
+    jq \
+    less \
+    openssl \
+    python3 \
+    python3-pip \
+    python3-venv \
+    ripgrep \
+    shellcheck \
+    sqlite3 \
+    wget \
+  && rm -rf /var/lib/apt/lists/*
+
+# Node.js 22.x
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+  && apt-get install -y --no-install-recommends nodejs \
+  && rm -rf /var/lib/apt/lists/*
+
+# kubectl (client)
+RUN KUBECTL_VER="$(curl -fsSL https://dl.k8s.io/release/stable.txt)" \
+  && curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/amd64/kubectl" -o /usr/local/bin/kubectl \
+  && chmod 0755 /usr/local/bin/kubectl
+
+# helm v3/v4 via official installer
+RUN curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+
+# Non-root operator user (UID/GID 1000)
+RUN groupadd --gid 1000 antec \
+  && useradd --uid 1000 --gid 1000 -m -s /bin/bash antec \
+  && mkdir -p /home/antec/workspace/antec \
+  && chown -R antec:antec /home/antec
+
+USER antec
+WORKDIR /home/antec/workspace/antec

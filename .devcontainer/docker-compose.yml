@@ -1,0 +1,33 @@
+services:
+  antec-sandbox:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: antec-sandbox
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - antec-network
+    # Docker socket is deliberately NOT mounted: build/push images on the host,
+    # run helm/kubectl/shellcheck/dry-run validations inside antec-sandbox.
+    # Only mount ~/git/antec (NEVER ~/git/, which also holds private-repos).
+    volumes:
+      - ..:/home/antec/workspace/antec:rw
+      - antec-npm-cache:/home/antec/.npm:rw
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777
+      - /home/antec/.kube:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700
+    environment:
+      - HOME=/home/antec
+      - ANTEC_SANDBOX=1
+    command: ["sleep", "infinity"]
+
+networks:
+  antec-network:
+    driver: bridge
+
+volumes:
+  antec-npm-cache:

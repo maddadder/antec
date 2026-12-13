@@ -2,12 +2,16 @@ Deployment Scripts (Ephemeral-Key Operator Workflow)
 
 All scripts default to dry-run (`helm lint`, `helm template`, and `kubectl diff` when a cluster is reachable). Cluster/registry mutations require `--apply`. Guarded core infra (`leenet-ingress`, `hls-origin`) additionally requires `--guard-confirm`.
 
+Host-vs-Sandbox Split (`antec-sandbox`):
+- `~/git/antec/.devcontainer/` runs `antec-sandbox` with `helm`, `kubectl`, `shellcheck`, `node`, `python3`, and `git`, with `/var/run/docker.sock` intentionally unmounted and zero shared mounts/networks with Nostr/Marmot sandboxes.
+- Run `helm` / `kubectl` / `shellcheck` / dry-run checks inside `antec-sandbox`.
+- Run `docker build` and `docker push` (to `192.168.8.103:32000`) on the host, then deploy from `antec-sandbox` with `--skip-build`.
+
 3-Step Operator Workflow:
 
-1. Stage ephemeral credentials on this PC (never commit secrets or pass them via `--set`):
-   - Copy your temporary kubeconfig to a `chmod 600` file and point `ANTEC_KUBECONFIG` (or `KUBECONFIG`) at it:
-     `chmod 600 ~/.kube/antec-prod.yaml`
-     `export ANTEC_KUBECONFIG=~/.kube/antec-prod.yaml`
+1. Stage ephemeral credentials (inside `antec-sandbox`, `/home/antec/.kube` is an isolated `tmpfs` cleared when the container stops):
+   - Copy your temporary kubeconfig to `/home/antec/.kube/antec-prod.yaml` (`chmod 600`) and export:
+     `export ANTEC_KUBECONFIG=/home/antec/.kube/antec-prod.yaml`
      `export ANTEC_EXPECTED_CONTEXT=microk8s`
    - For `ddns-route53`, `leenet-ingress`, or `hls-origin` first-time/non-`--reuse-values` deploys, create gitignored `charts/<chart>/values.local.yaml` (`chmod 600`) or pre-create K8s Secrets.
    - If pushing to `192.168.8.103:32000`, stage registry auth in an isolated `DOCKER_CONFIG` if needed (`export ANTEC_DOCKER_CONFIG=/tmp/docker-antec`).

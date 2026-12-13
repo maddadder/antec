@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/deploy-common.sh"
+
+SVC_NAME="tnt86-shopstr"
+CHART_NAME="tnt86-shopstr"
+DEFAULT_REPO_DIR="${HOME}/git/tnt86-shopstr"
+IMAGE_REPO="192.168.8.103:32000/tnt86-shopstr"
+
+build_tnt86_shopstr() {
+  local repo_dir="${REPO_DIR_OVERRIDE:-${DEFAULT_REPO_DIR}}"
+  local tag="${TAG_OVERRIDE:-$(awk '/^appVersion:/ {gsub(/["'\'' ]/, "", $2); print $2}' "${CHARTS_ROOT}/${CHART_NAME}/Chart.yaml")}"
+  [[ -d "${repo_dir}/.git" ]] || die "Repo not found: ${repo_dir}"
+  if [[ "${ALLOW_DIRTY}" == "0" && -n "$(git -C "${repo_dir}" status --porcelain)" ]]; then
+    die "Dirty git working tree in ${repo_dir} (commit or pass --allow-dirty)"
+  fi
+  require_cmd npm
+  require_cmd docker
+  log_info "Running type-check & lint in ${repo_dir}..."
+  (cd "${repo_dir}" && npm run type-check && npm run lint)
+  log_info "Building & pushing ${IMAGE_REPO}:${tag}..."
+  docker build -t "${IMAGE_REPO}:${tag}" "${repo_dir}"
+  docker push "${IMAGE_REPO}:${tag}"
+}
+
+verify_tnt86_shopstr() {
+  verify_https_endpoint "tnt86.com" "/"
+}
+
+BUILD_FN="build_tnt86_shopstr"
+VERIFY_FN="verify_tnt86_shopstr"
+
+parse_deploy_args "$@"
+deploy_helm_service

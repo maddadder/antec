@@ -482,9 +482,32 @@ wait_for_release_ready() {
     now_ts="$(date +%s)"
     elapsed=$((now_ts - start_ts))
 
-    # Fast-fail after 15s grace if any release pod hits a terminal waiting reason
-    if [[ "${elapsed}" -ge 15 ]]; then
-      bad_state="$(kubectl get pods -n "${ns}" -l "app.kubernetes.io/instance=${release}" --no-headers 2>/dev/null | awk '$3 ~ /^(CrashLoopBackOff|CreateContainerConfigError|ImagePullBackOff|ErrImagePull|InvalidImageName)$/ {print $1 " (" $3 ")"; exit}' || true)"
+    # Fast-fail after 25s grace if any NEW pod created during this rollout hits a terminal waiting reason
+    if [[ "${elapsed}" -ge 25 ]]; then
+      local pods_json
+      pods_json="$(kubectl get pods -n "${ns}" -l "app.kubernetes.io/instance=${release}" -o json 2>/dev/null || true)"
+      bad_state="$(ANTEC_PODS_JSON="${pods_json}" python3 - "${start_ts}" <<'PY' 2>/dev/null || true
+import datetime, json, os, sys
+start_ts = int(sys.argv[1]) - 5
+bad_reasons = {"CrashLoopBackOff", "CreateContainerConfigError", "ImagePullBackOff", "ErrImagePull", "InvalidImageName"}
+raw_json = os.environ.get("ANTEC_PODS_JSON", "")
+if not raw_json:
+    sys.exit(0)
+data = json.loads(raw_json)
+for pod in data.get("items", []):
+    cts = pod.get("metadata", {}).get("creationTimestamp", "")
+    if not cts:
+        continue
+    ts = int(datetime.datetime.fromisoformat(cts.replace("Z", "+00:00")).timestamp())
+    if ts < start_ts:
+        continue
+    for cs in pod.get("status", {}).get("containerStatuses", []) + pod.get("status", {}).get("initContainerStatuses", []):
+        reason = cs.get("state", {}).get("waiting", {}).get("reason", "")
+        if reason in bad_reasons:
+            print(f"{pod['metadata']['name']} ({reason})")
+            sys.exit(0)
+PY
+)"
       if [[ -n "${bad_state}" ]]; then
         log_err "Fast-failing rollout for ${release}: pod ${bad_state}"
         return 1

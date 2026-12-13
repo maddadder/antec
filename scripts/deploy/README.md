@@ -7,10 +7,20 @@ Host-vs-Sandbox Split (`antec-sandbox`):
 - Run `helm` / `kubectl` / `shellcheck` / dry-run checks inside `antec-sandbox` (with zero production keys staged).
 - Run `docker build`, `docker push` (to `192.168.8.103:32000`), and `--apply` / `diagnose` on the host with ephemeral credentials, then scrub keys and hand back only the redacted `logs/deploy-<ts>.log` for post-deploy verification.
 
+Kubeconfig Resolution & Permissions:
+- `init_ephemeral_auth` resolves the active kubeconfig in precedence order:
+  1. `$ANTEC_KUBECONFIG` (overrides `$KUBECONFIG` when set)
+  2. `$KUBECONFIG` (supports single paths and colon-separated lists)
+  3. `${HOME}/.kube/config` (default fallback when neither env var is set)
+- Any existing resolved kubeconfig file with permissions looser than `0600` (e.g. `0644`) triggers a warning; always run `chmod 600` on kubeconfig files.
+
 4-Step Zero-Trust Operator Workflow:
 
 1. Capture read-only baseline & TLS diagnostics on host (before any mutations):
-   - `export ANTEC_KUBECONFIG=/path/to/ephemeral-kubeconfig.yaml` (`chmod 600`)
+   - Stage credentials using one of the supported kubeconfig setups (`chmod 600`):
+     - `export ANTEC_KUBECONFIG=/path/to/ephemeral-kubeconfig.yaml` (recommended for ephemeral runs), OR
+     - `export KUBECONFIG=/path/to/kubeconfig.yaml` (or colon-separated paths), OR
+     - `${HOME}/.kube/config`
    - `export ANTEC_EXPECTED_CONTEXT=microk8s`
    - `./scripts/deploy.sh diagnose` (captures `helm list -A`, `pods/pvc/ingress/certificate/order/challenge`, warning events, and `ollama.dankapps.app` TLS/ingress details into `logs/deploy-<ts>.log`).
 
@@ -28,8 +38,10 @@ Host-vs-Sandbox Split (`antec-sandbox`):
      `./scripts/deploy.sh leenet-ingress --apply --guard-confirm`
 
 3. Scrub keys & verify endpoints:
-   - Remove temporary kubeconfig/docker-config and check for any lingering local secret files:
+   - Remove temporary kubeconfig/docker-config and audit for any lingering local secret files:
      `./scripts/deploy.sh scrub-keys`
+     - Deletes explicit ephemeral paths (`$ANTEC_KUBECONFIG`, `~/.kube/antec-prod.yaml`, `~/.kube/antec-prod.tmp`, `$ANTEC_DOCKER_CONFIG`).
+     - Audits and warns (without deleting) if `~/.kube/config`, any existing `$KUBECONFIG` file, `~/.docker/config.json`, `charts/*/values.local.y*ml`, `key.json`, or a dirty git working tree remain.
    - Verify all external TLS/HTTP/NIP-11/WS endpoints + `stream.dankapps.app`:
      `./scripts/deploy.sh verify`
 

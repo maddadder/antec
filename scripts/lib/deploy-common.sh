@@ -93,19 +93,27 @@ antec_cleanup_ephemeral() {
 trap antec_cleanup_ephemeral EXIT
 
 init_ephemeral_auth() {
+  local -a kube_paths=()
   if [[ -n "${ANTEC_KUBECONFIG:-}" ]]; then
     export KUBECONFIG="${ANTEC_KUBECONFIG}"
   fi
   if [[ -n "${ANTEC_DOCKER_CONFIG:-}" ]]; then
     export DOCKER_CONFIG="${ANTEC_DOCKER_CONFIG}"
   fi
-  if [[ -n "${KUBECONFIG:-}" && -f "${KUBECONFIG}" ]]; then
-    local mode
-    mode="$(stat -c '%a' "${KUBECONFIG}" 2>/dev/null || echo "")"
-    if [[ -n "${mode}" && "${mode}" != "600" && "${mode}" != "400" ]]; then
-      log_warn "KUBECONFIG (${KUBECONFIG}) permissions are ${mode}; recommend chmod 600"
-    fi
+  if [[ -n "${KUBECONFIG:-}" ]]; then
+    IFS=':' read -r -a kube_paths <<< "${KUBECONFIG}"
+  elif [[ -f "${HOME}/.kube/config" ]]; then
+    kube_paths=("${HOME}/.kube/config")
   fi
+
+  local kc mode
+  for kc in "${kube_paths[@]:-}"; do
+    [[ -n "${kc}" && -f "${kc}" ]] || continue
+    mode="$(stat -c '%a' "${kc}" 2>/dev/null || echo "")"
+    if [[ "${mode}" =~ ^[0-7]+$ ]] && (( (8#${mode} & 8#177) != 0 )); then
+      log_warn "Kubeconfig (${kc}) permissions are ${mode} (looser than 0600); recommend chmod 600"
+    fi
+  done
 }
 
 usage_common() {

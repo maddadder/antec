@@ -34,6 +34,21 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.database.secretName }}
+          env:
+            - name: PGUSER
+              valueFrom:
+                [REDACTED-kv_secret]Ref:
+                  name: {{ .Values.database.secretName }}
+                  key: username
+            - name: PGPASSWORD
+              valueFrom:
+                [REDACTED-kv_secret]Ref:
+                  name: {{ .Values.database.secretName }}
+                  key: password
+            - name: DATABASE_URL
+              value: "[REDACTED-connstring]://://$(PGUSER):$(PGPASSWORD)@{{ .Values.database.host }}:{{ .Values.database.port }}/{{ .Values.database.name }}"
+          {{- end }}
           volumeMounts:
           - name: paintedravendesign-shopstr-data
             mountPath: /root

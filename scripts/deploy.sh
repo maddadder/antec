@@ -61,7 +61,13 @@ run_scrub_keys() {
   log_info "Scrubbing ephemeral credentials and checking for lingering secrets..."
   local found=0
   local p
-  for p in "${ANTEC_KUBECONFIG:-}" "${HOME}/.kube/antec-prod.yaml" "${HOME}/.kube/antec-prod.tmp"; do
+  local -a ephemeral_kube_paths=("${HOME}/.kube/antec-prod.yaml" "${HOME}/.kube/antec-prod.tmp")
+  if [[ -n "${ANTEC_KUBECONFIG:-}" ]]; then
+    local -a antec_kc_entries=()
+    IFS=':' read -r -a antec_kc_entries <<< "${ANTEC_KUBECONFIG}"
+    ephemeral_kube_paths=("${antec_kc_entries[@]}" "${ephemeral_kube_paths[@]}")
+  fi
+  for p in "${ephemeral_kube_paths[@]}"; do
     if [[ -n "${p}" && -f "${p}" ]]; then
       rm -f "${p}"
       log_info "Removed kubeconfig: ${p}"
@@ -71,6 +77,26 @@ run_scrub_keys() {
     rm -rf "${ANTEC_DOCKER_CONFIG}"
     log_info "Removed ephemeral docker config: ${ANTEC_DOCKER_CONFIG}"
   fi
+
+  if [[ -f "${HOME}/.kube/config" ]]; then
+    log_warn "Host kubeconfig still present (not deleted): ${HOME}/.kube/config"
+    found=1
+  fi
+  if [[ -n "${KUBECONFIG:-}" ]]; then
+    local -a kc_entries=()
+    IFS=':' read -r -a kc_entries <<< "${KUBECONFIG}"
+    for p in "${kc_entries[@]}"; do
+      if [[ -n "${p}" && -f "${p}" && "${p}" != "${HOME}/.kube/config" ]]; then
+        log_warn "KUBECONFIG file still present (not deleted): ${p}"
+        found=1
+      fi
+    done
+  fi
+  if [[ -f "${HOME}/.docker/config.json" ]]; then
+    log_warn "Docker config still present (not deleted): ${HOME}/.docker/config.json"
+    found=1
+  fi
+
   while IFS= read -r -d '' p; do
     log_warn "Local values file still present (gitignored): ${p}"
     found=1

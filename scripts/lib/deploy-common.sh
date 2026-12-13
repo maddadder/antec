@@ -329,12 +329,15 @@ run_diagnose() {
     log_info "--- Node capacity, conditions & GPU allocation (kubectl describe nodes) ---"
     kubectl describe nodes 2>&1 || true
 
+    log_info "--- Container registry service (container-registry) ---"
+    kubectl get svc -n container-registry -o wide 2>&1 || true
+
     log_info "--- whisper-live Deployment, ReplicaSet & pod status summary ---"
     kubectl get deploy,rs -n default -l app.kubernetes.io/name=whisper-live -o wide 2>&1 || true
     kubectl describe deploy whisper-live -n default 2>&1 || true
     kubectl get pods -n default -l app.kubernetes.io/name=whisper-live --no-headers 2>&1 | awk '{print $3}' | sort | uniq -c || true
     local sample_dead_pod
-    sample_dead_pod="$(kubectl get pods -n default -l app.kubernetes.io/name=whisper-live --no-headers 2>/dev/null | awk '$3=="ContainerStatusUnknown" || $3=="Unknown" {print $1; exit}')"
+    sample_dead_pod="$(kubectl get pods -n default -l app.kubernetes.io/name=whisper-live --no-headers 2>/dev/null | awk '($3=="ContainerStatusUnknown" || $3=="Unknown") && !found {print $1; found=1}' || true)"
     if [[ -n "${sample_dead_pod}" ]]; then
       log_info "--- Sample dead whisper-live pod (${sample_dead_pod}) ---"
       kubectl describe pod "${sample_dead_pod}" -n default 2>&1 || true

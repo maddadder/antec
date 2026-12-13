@@ -25,7 +25,8 @@ RELEASE_NAME=""
 EXPECTED_CONTEXT="${ANTEC_EXPECTED_CONTEXT:-microk8s}"
 ALLOW_ANY_CONTEXT=0
 GUARD_CONFIRM="${ANTEC_GUARD_CONFIRM:-0}"
-TIMEOUT="${ANTEC_TIMEOUT:-5m}"
+TIMEOUT="${ANTEC_TIMEOUT:-2m}"
+ROLLBACK_TIMEOUT="${ANTEC_ROLLBACK_TIMEOUT:-90s}"
 REUSE_VALUES=0
 BACKUP_DIR="${ANTEC_BACKUP_DIR:-${TMPDIR:-/tmp}/antec-backups}"
 
@@ -367,6 +368,15 @@ for doc in re.split(r"(?m)^---\s*$", raw):
         if not re.search(r"\bWEBUI_SECRET_KEY(?:_FILE)?\b", doc):
             errors.append(f"{doc_name}: open-webui with runAsUser > 0 requires WEBUI_SECRET_KEY or WEBUI_SECRET_KEY_FILE")
 
+    if any(u > 0 for u in uids) and re.search(r"(?ms)drop:\s*\n\s*-\s*ALL\b", doc):
+        if not re.search(r"(?ms)add:\s*\n(?:\s*-\s*[^\n]+\n)*?\s*-\s*NET_BIND_SERVICE\b", doc):
+            for pm in re.finditer(r"(?m)^\s*-?\s*containerPort:\s*(\d+)\b", doc):
+                port = int(pm.group(1))
+                if port < 1024:
+                    errors.append(
+                        f"{doc_name}: sets runAsUser > 0 with capabilities.drop: [ALL] (no NET_BIND_SERVICE) and containerPort {port} < 1024"
+                    )
+
     if re.search(r"\bDATABASE_URL\b|\benvFrom:", doc):
         has_db_env_or_envfrom = True
 
@@ -434,6 +444,59 @@ log_post_deploy_snapshot() {
   kubectl get pods,certificates,ingress -n "${NAMESPACE}" -o wide 2>&1 || true
   log_info "--- Recent warning events (ns=${NAMESPACE}) ---"
   kubectl get events -n "${NAMESPACE}" --field-selector type=Warning --sort-by='.lastTimestamp' 2>&1 | tail -n 20 || true
+}
+
+wait_for_release_ready() {
+  local release="$1"
+  local ns="$2"
+  local timeout_dur="${3:-2m}"
+  local max_secs=120
+  if [[ "${timeout_dur}" =~ ^([0-9]+)m$ ]]; then
+    max_secs=$((BASH_REMATCH[1] * 60))
+  elif [[ "${timeout_dur}" =~ ^([0-9]+)s$ ]]; then
+    max_secs="${BASH_REMATCH[1]}"
+  fi
+
+  local workloads wl
+  workloads="$(kubectl get deploy,sts -n "${ns}" -l "app.kubernetes.io/instance=${release}" -o name 2>/dev/null || true)"
+  if [[ -z "${workloads}" ]]; then
+    workloads="$(kubectl get deploy,sts -n "${ns}" -o name 2>/dev/null | grep -E "/${release}(-|$)" || true)"
+  fi
+  [[ -n "${workloads}" ]] || return 0
+
+  local start_ts now_ts elapsed bad_state
+  start_ts="$(date +%s)"
+  while true; do
+    local all_ready=1
+    while IFS= read -r wl; do
+      [[ -n "${wl}" ]] || continue
+      if ! kubectl rollout status "${wl}" -n "${ns}" --timeout=5s >/dev/null 2>&1; then
+        all_ready=0
+      fi
+    done <<< "${workloads}"
+
+    if [[ "${all_ready}" == "1" ]]; then
+      return 0
+    fi
+
+    now_ts="$(date +%s)"
+    elapsed=$((now_ts - start_ts))
+
+    # Fast-fail after 15s grace if any release pod hits a terminal waiting reason
+    if [[ "${elapsed}" -ge 15 ]]; then
+      bad_state="$(kubectl get pods -n "${ns}" -l "app.kubernetes.io/instance=${release}" --no-headers 2>/dev/null | awk '$3 ~ /^(CrashLoopBackOff|CreateContainerConfigError|ImagePullBackOff|ErrImagePull|InvalidImageName)$/ {print $1 " (" $3 ")"; exit}' || true)"
+      if [[ -n "${bad_state}" ]]; then
+        log_err "Fast-failing rollout for ${release}: pod ${bad_state}"
+        return 1
+      fi
+    fi
+
+    if [[ "${elapsed}" -ge "${max_secs}" ]]; then
+      log_err "Rollout timed out after ${elapsed}s for ${release}"
+      return 1
+    fi
+    sleep 5
+  done
 }
 
 run_diagnose() {
@@ -666,20 +729,20 @@ deploy_helm_service() {
 
   check_k8s_refs_exist "${rendered}"
 
-  local upgrade_args=(upgrade --install "${RELEASE_NAME}" "${chart_dir}" -n "${NAMESPACE}" --wait --timeout "${TIMEOUT}")
+  local upgrade_args=(upgrade --install "${RELEASE_NAME}" "${chart_dir}" -n "${NAMESPACE}")
   if [[ "${REUSE_VALUES}" == "1" ]]; then
     upgrade_args+=(--reuse-values)
   fi
   upgrade_args+=("${helm_args[@]}")
 
-  log_info "Deploying ${RELEASE_NAME} (ns=${NAMESPACE})..."
-  if ! helm "${upgrade_args[@]}"; then
-    log_err "Helm upgrade failed for ${RELEASE_NAME}"
+  log_info "Deploying ${RELEASE_NAME} (ns=${NAMESPACE}, rollout timeout=${TIMEOUT})..."
+  if ! helm "${upgrade_args[@]}" || ! wait_for_release_ready "${RELEASE_NAME}" "${NAMESPACE}" "${TIMEOUT}"; then
+    log_err "Helm upgrade or rollout failed for ${RELEASE_NAME}"
     log_post_deploy_snapshot
     if [[ -n "${prev_rev}" ]]; then
       if [[ "${ANTEC_AUTO_ROLLBACK:-0}" == "1" ]]; then
-        log_warn "Auto-rolling back ${RELEASE_NAME} to revision ${prev_rev}"
-        helm rollback "${RELEASE_NAME}" "${prev_rev}" -n "${NAMESPACE}" --wait --timeout "${TIMEOUT}"
+        log_warn "Auto-rolling back ${RELEASE_NAME} to revision ${prev_rev} (timeout=${ROLLBACK_TIMEOUT})"
+        helm rollback "${RELEASE_NAME}" "${prev_rev}" -n "${NAMESPACE}" --wait --timeout "${ROLLBACK_TIMEOUT}" || true
       else
         log_warn "To roll back manually: $0 --rollback ${prev_rev}"
       fi
@@ -693,8 +756,8 @@ deploy_helm_service() {
     if ! "${VERIFY_FN}"; then
       log_err "Post-deploy verification failed for ${RELEASE_NAME}"
       if [[ -n "${prev_rev}" && "${ANTEC_AUTO_ROLLBACK:-0}" == "1" ]]; then
-        log_warn "Auto-rolling back ${RELEASE_NAME} to revision ${prev_rev} after verify failure"
-        helm rollback "${RELEASE_NAME}" "${prev_rev}" -n "${NAMESPACE}" --wait --timeout "${TIMEOUT}" || true
+        log_warn "Auto-rolling back ${RELEASE_NAME} to revision ${prev_rev} after verify failure (timeout=${ROLLBACK_TIMEOUT})"
+        helm rollback "${RELEASE_NAME}" "${prev_rev}" -n "${NAMESPACE}" --wait --timeout "${ROLLBACK_TIMEOUT}" || true
       fi
       return 1
     fi

@@ -26,6 +26,7 @@ usage() {
 Usage: $(basename "$0") <command|service> [OPTIONS]
 
 Commands:
+  release [OPTIONS]     End-to-end run: diagnose -> plan all -> (apply if --apply) -> verify -> scrub-keys on EXIT
   plan [all|<service>]  Dry-run preview (helm lint, template, kubectl diff; rejects --apply)
   apply <service>       Deploy/upgrade one service (forwards --apply; guarded infra needs --guard-confirm)
   diagnose              Capture read-only cluster/cert/ollama TLS snapshot into logs/deploy-<ts>.log
@@ -155,6 +156,59 @@ has_mutating_or_alt_flag() {
   return 1
 }
 
+run_release() {
+  local apply_mode=0
+  local -a extra_args=()
+  local arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --apply) apply_mode=1 ;;
+      --dry-run) apply_mode=0 ;;
+      --skip-build|--allow-dirty|--allow-any-context) extra_args+=("${arg}") ;;
+      *) die "Unsupported flag for 'release': ${arg} (supported: --dry-run, --apply, --skip-build, --allow-dirty, --allow-any-context)" ;;
+    esac
+  done
+
+  init_deploy_log
+  # Always scrub ephemeral credentials when 'release' exits (success or failure).
+  trap 'run_scrub_keys; antec_cleanup_ephemeral' EXIT
+
+  log_info "=== Release Step 1/4: diagnose ==="
+  run_diagnose
+
+  log_info "=== Release Step 2/4: plan all ==="
+  run_all_services --dry-run
+
+  if [[ "${apply_mode}" == "1" ]]; then
+    log_info "=== Release Step 3/4: apply non-guarded services ==="
+    if command -v helm >/dev/null 2>&1 && check_cluster_reachable; then
+      local pending_list rel last_ok
+      pending_list="$(helm list -n default -a --pending -o json 2>/dev/null | jq -r '.[].name // empty' || true)"
+      for rel in ${pending_list}; do
+        last_ok="$(helm history "${rel}" -n default -o json 2>/dev/null | jq -r '[.[] | select(.status=="deployed")][-1].revision // empty' || true)"
+        if [[ -n "${last_ok}" ]]; then
+          log_warn "Clearing pending Helm lock on ${rel} by rolling back to last deployed revision ${last_ok}"
+          helm rollback "${rel}" "${last_ok}" -n default --wait || log_warn "Rollback of ${rel} failed; continuing"
+        else
+          log_warn "Release ${rel} is in pending state with no prior deployed revision"
+        fi
+      done
+    fi
+
+    local svc
+    for svc in "${APP_SERVICES[@]}"; do
+      log_info "=== Applying ${svc} ==="
+      "${DEPLOY_DIR}/${svc}.sh" --apply "${extra_args[@]}"
+    done
+
+    log_info "=== Release Step 4/4: verify ==="
+    run_verify_all
+  else
+    log_info "=== Release dry-run mode (skipping apply; running non-fatal external verify) ==="
+    run_verify_all || log_warn "External verify reported failures during dry-run"
+  fi
+}
+
 [[ $# -ge 1 ]] || { usage; exit 1; }
 TARGET="$1"
 shift
@@ -163,6 +217,9 @@ case "${TARGET}" in
   -h|--help)
     usage
     exit 0
+    ;;
+  release)
+    run_release "$@"
     ;;
   plan)
     [[ $# -ge 1 ]] || die "Usage: $(basename "$0") plan <all|service> [OPTIONS]"

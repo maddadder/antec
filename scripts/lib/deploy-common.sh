@@ -330,8 +330,8 @@ run_diagnose() {
     log_info "kubectl context: ${ctx}"
 
     if command -v helm >/dev/null 2>&1; then
-      log_info "--- helm list -A --all ---"
-      helm list -A --all 2>&1 || true
+      log_info "--- helm list -A -a ---"
+      helm list -A -a 2>&1 || true
     fi
 
     log_info "--- kubectl get pods,pvc,ingress,certificate,order,challenge -A ---"

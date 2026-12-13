@@ -3,8 +3,17 @@ Deployment Runbook (Zero-Trust Operator Workflow)
 All scripts default to dry-run (`helm lint`, `helm template`, stale-registry check, and `kubectl diff`). Cluster/registry mutations require `--apply`. Every `deploy.sh` run (except `scrub-keys` and `--help`) writes a secret-redacted log to `logs/deploy-<ts>.log` (gitignored).
 
 ================================================================================
-PART 1: LINEAR OPERATOR RUNBOOK (Follow Steps 1 -> 5 in order)
+PART 1: LINEAR OPERATOR RUNBOOK
 ================================================================================
+
+Recommended Single-Command Path (runs diagnose -> plan all -> apply -> verify -> guaranteed scrub-keys on EXIT, all in one redacted logs/deploy-<ts>.log):
+  chmod 600 ~/.kube/config   # or your ephemeral kubeconfig path
+  export ANTEC_EXPECTED_CONTEXT=microk8s
+  ./scripts/deploy.sh release --apply --skip-build
+
+  (Omit `--apply` for a full dry-run pass; omit `--skip-build` to run local tests, `docker build`, and `docker push` to `localhost:32000` via tunnel.)
+
+Manual Step-by-Step Alternative (Steps 1 -> 5 in order):
 
 Step 1 — Set kubeconfig & expected cluster context (on host)
   chmod 600 ~/.kube/config   # or your ephemeral kubeconfig path
@@ -83,6 +92,6 @@ Failure, Backup & Scrubbing Gates:
 - `scrub-keys`: deletes `$ANTEC_KUBECONFIG`, `~/.kube/antec-prod.yaml`, `~/.kube/antec-prod.tmp`, and `$ANTEC_DOCKER_CONFIG`; audits and warns (without deleting) if `~/.kube/config`, `$KUBECONFIG`, `~/.docker/config.json`, `charts/*/values.local.y*ml`, `key.json`, or a dirty git tree remain.
 
 CLI Flags & Environment Variables:
-- Subcommands (`deploy.sh`): `plan [all|<service>]`, `apply <service>`, `diagnose`, `verify`, `scrub-keys`, `-h|--help` (legacy: `all [--include-guarded]`, `<service>`).
+- Subcommands (`deploy.sh`): `release [--apply] [--skip-build]`, `plan [all|<service>]`, `apply <service>`, `diagnose`, `verify`, `scrub-keys`, `-h|--help` (legacy: `all [--include-guarded]`, `<service>`).
 - Per-service flags (`deploy-common.sh`): `--dry-run`, `--apply`, `--tag <ver>`, `--repo-dir <path>`, `--skip-build`, `--allow-dirty`, `--rollback <rev>`, `--verify`, `--diagnose`, `--namespace <ns>`, `--release <name>`, `--expected-context <re>`, `--allow-any-context`, `--reuse-values`, `--no-reuse-values`, `--timeout <dur>`, `--backup-dir <dir>`, `--guard-confirm`.
 - Environment variables: `ANTEC_KUBECONFIG`, `ANTEC_EXPECTED_CONTEXT`, `ANTEC_DOCKER_CONFIG`, `ANTEC_EPHEMERAL_CLEANUP`, `ANTEC_REGISTRY`, `ANTEC_REPO_BASE`, `ANTEC_NAMESPACE`, `ANTEC_TIMEOUT`, `ANTEC_BACKUP_DIR`, `ANTEC_AUTO_ROLLBACK`, `ANTEC_GUARD_CONFIRM`, `ANTEC_LOG_DIR`, `ANTEC_LOG_FILE`, `ANTEC_NO_LOG`.

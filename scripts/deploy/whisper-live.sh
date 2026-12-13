@@ -3,7 +3,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/deploy-common.sh"
 
 SVC_NAME="whisper-live"
 CHART_NAME="whisper-live"
-DEFAULT_REPO_DIR="${HOME}/git/WhisperLive"
+DEFAULT_REPO_DIR="${ANTEC_REPO_BASE:-$([[ -d /home/antec/workspace/WhisperLive ]] && echo /home/antec/workspace || echo "${HOME}/git")}/WhisperLive"
 IMAGE_REPO="192.168.8.103:32000/whisperlive-gpu"
 
 build_whisper_live() {

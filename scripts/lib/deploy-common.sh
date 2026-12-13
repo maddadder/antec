@@ -50,10 +50,11 @@ redact_log_stream() {
   sed -u -E \
     -e 's/Bearer [^"[:space:]]+/Bearer [REDACTED]/g' \
     -e 's/([Aa]uthorization:[[:space:]]*)[^[:space:]]+/\1[REDACTED]/g' \
-    -e 's/AKIA[0-9A-Z]{16}/[REDACTED_AWS_KEY]/g' \
+    -e 's/(AKIA|ASIA)[0-9A-Z]{16}/[REDACTED_AWS_KEY]/g' \
     -e 's/(ghp_|github_pat_|sk-)[A-Za-z0-9_-]{12,}/[REDACTED_TOKEN]/g' \
+    -e 's/nsec1[0-9a-z]{20,}/[REDACTED_NSEC]/g' \
     -e 's/(https?:\/\/)[^:@\/[:space:]]+:[^@\/[:space:]]+@/\1[REDACTED]@/g' \
-    -e 's/([Pp]assword|[Pp]asswd|[Ss]ecret|[Tt]oken|api[_-]?key|accessKey|secretKey|privateKey|client-key-data|client-certificate-data|certificate-authority-data|token-id)([[:space:]]*[:=][[:space:]]*)[^[:space:]"'\'']+/\1\2[REDACTED]/g' \
+    -e 's/([A-Za-z0-9_.-]*([Pp]assword|[Pp]asswd|[Ss]ecret|[Tt]oken|[Pp]rivate[-_]?[Kk]ey|[Aa]ccess[-_]?[Kk]ey|[Aa]pi[-_]?[Kk]ey|[Cc]redential|[Vv]apid|client-key-data|client-certificate-data|certificate-authority-data)[A-Za-z0-9_.-]*)([[:space:]]*[:=][[:space:]]*)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]]+)/\1\3[REDACTED]/g' \
     -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\[REDACTED_PRIVATE_KEY]'
 }
 
@@ -66,6 +67,9 @@ init_deploy_log() {
     if [[ -z "${ANTEC_LOG_FILE:-}" ]]; then
       ANTEC_LOG_FILE="${LOG_DIR}/deploy-$(date -u +%Y%m%dT%H%M%SZ).log"
     fi
+    umask 077
+    : > "${ANTEC_LOG_FILE}"
+    chmod 600 "${ANTEC_LOG_FILE}"
     export ANTEC_LOG_FILE
     export ANTEC_LOG_ACTIVE=1
     ANTEC_LOG_OWNER=1

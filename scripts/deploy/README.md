@@ -1,26 +1,24 @@
 Deployment Scripts (Ephemeral-Key Operator Workflow)
 
-All scripts default to dry-run (`helm lint`, `helm template`, and `kubectl diff` when a cluster is reachable). Cluster/registry mutations require `--apply`. Guarded core infra (`leenet-ingress`, `hls-origin`) additionally requires `--guard-confirm`.
+All scripts default to dry-run (`helm lint`, `helm template`, and `kubectl diff` when a cluster is reachable). Cluster/registry mutations require `--apply`. Guarded core infra (`leenet-ingress`, `hls-origin`) additionally requires `--guard-confirm`. Every `deploy.sh` run (except `scrub-keys` and `--help`) writes a secret-redacted log to `logs/deploy-<ts>.log` (gitignored).
 
 Host-vs-Sandbox Split (`antec-sandbox`):
 - `~/git/antec/.devcontainer/` runs `antec-sandbox` with `helm`, `kubectl`, `shellcheck`, `node`, `python3`, and `git`, with `/var/run/docker.sock` intentionally unmounted and zero shared mounts/networks with Nostr/Marmot sandboxes.
-- Run `helm` / `kubectl` / `shellcheck` / dry-run checks inside `antec-sandbox`.
-- Run `docker build` and `docker push` (to `192.168.8.103:32000`) on the host, then deploy from `antec-sandbox` with `--skip-build`.
+- Run `helm` / `kubectl` / `shellcheck` / dry-run checks inside `antec-sandbox` (with zero production keys staged).
+- Run `docker build`, `docker push` (to `192.168.8.103:32000`), and `--apply` / `diagnose` on the host with ephemeral credentials, then scrub keys and hand back only the redacted `logs/deploy-<ts>.log` for post-deploy verification.
 
-3-Step Operator Workflow:
+4-Step Zero-Trust Operator Workflow:
 
-1. Stage ephemeral credentials (inside `antec-sandbox`, `/home/antec/.kube` is an isolated `tmpfs` cleared when the container stops):
-   - Copy your temporary kubeconfig to `/home/antec/.kube/antec-prod.yaml` (`chmod 600`) and export:
-     `export ANTEC_KUBECONFIG=/home/antec/.kube/antec-prod.yaml`
-     `export ANTEC_EXPECTED_CONTEXT=microk8s`
-   - For `ddns-route53`, `leenet-ingress`, or `hls-origin` first-time/non-`--reuse-values` deploys, create gitignored `charts/<chart>/values.local.yaml` (`chmod 600`) or pre-create K8s Secrets.
-   - If pushing to `192.168.8.103:32000`, stage registry auth in an isolated `DOCKER_CONFIG` if needed (`export ANTEC_DOCKER_CONFIG=/tmp/docker-antec`).
+1. Capture read-only baseline & TLS diagnostics on host (before any mutations):
+   - `export ANTEC_KUBECONFIG=/path/to/ephemeral-kubeconfig.yaml` (`chmod 600`)
+   - `export ANTEC_EXPECTED_CONTEXT=microk8s`
+   - `./scripts/deploy.sh diagnose` (captures `helm list -A`, `pods/pvc/ingress/certificate/order/challenge`, warning events, and `llm.example.invalid` TLS/ingress details into `logs/deploy-<ts>.log`).
 
-2. Review dry-run diff, then apply:
+2. Review dry-run diff, then apply (one service at a time):
    - Preview all app charts (no cluster mutations):
      `./scripts/deploy.sh all`
-   - Apply one service (runs local tests/build/push for custom apps, backs up SQLite/PVC for stateful charts, captures `PREV_REV`, and upgrades with `--wait`):
-     `./scripts/deploy.sh tnt86-shopstr --apply`
+   - Apply one service (runs local tests/build/push for custom apps or `--skip-build` if already pushed, logs `PREV_REV` & `kubectl diff` summary, backs up SQLite/PVC for stateful charts with path/size, and upgrades with `--wait`):
+     `./scripts/deploy.sh tnt86-shopstr --apply --skip-build`
      `./scripts/deploy.sh open-webui --apply`
    - Override tag or repo path for future upgrades without editing scripts:
      `./scripts/deploy.sh tnt86-shopstr --tag 1.0.18 --repo-dir ~/git/tnt86-shopstr --apply`
@@ -34,3 +32,5 @@ Host-vs-Sandbox Split (`antec-sandbox`):
      `./scripts/deploy.sh scrub-keys`
    - Verify all external TLS/HTTP/NIP-11/WS endpoints + `stream.example.invalid`:
      `./scripts/deploy.sh verify`
+
+4. Share `logs/deploy-<ts>.log` (secret-redacted) for post-deploy verification.

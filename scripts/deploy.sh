@@ -28,6 +28,7 @@ Usage: $(basename "$0") <command|service> [OPTIONS]
 Commands:
   <service>           Run deploy script for one service (dry-run by default)
   all                 Run all non-guarded services (add --include-guarded --guard-confirm for infra)
+  diagnose            Capture read-only cluster/cert/ollama TLS snapshot into logs/deploy-<ts>.log
   verify              Run diag-readonly.sh --external + all endpoint TLS/HTTP/NIP-11/WS checks
   scrub-keys          Remove/check ephemeral kubeconfig, docker auth, and local secret files
 
@@ -99,13 +100,19 @@ case "${TARGET}" in
     usage
     exit 0
     ;;
+  diagnose|--diagnose)
+    init_deploy_log
+    run_diagnose
+    ;;
   verify)
+    init_deploy_log
     run_verify_all
     ;;
   scrub-keys)
     run_scrub_keys
     ;;
   all)
+    init_deploy_log
     include_guarded=0
     forward_args=()
     for arg in "$@"; do
@@ -127,8 +134,9 @@ case "${TARGET}" in
     fi
     ;;
   *)
+    init_deploy_log
     script="${DEPLOY_DIR}/${TARGET}.sh"
     [[ -x "${script}" ]] || die "Unknown service '${TARGET}' (expected ${script})"
-    exec "${script}" "$@"
+    "${script}" "$@"
     ;;
 esac

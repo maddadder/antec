@@ -109,7 +109,7 @@ Per-service flags (`scripts/lib/deploy-common.sh`):
   --expected-context <re> Regex/substring for allowed kubectl context (default: microk8s)
   --allow-any-context     Bypass kubectl context check
   --guard-confirm         Required for --apply/--rollback on guarded infra (hls-origin, leenet-ingress)
-  --timeout <dur>         Helm --timeout duration (default: 5m)
+  --timeout <dur>         Helm --timeout duration (default: 2m)
   --reuse-values          Pass --reuse-values to helm upgrade
   --no-reuse-values       Do not pass --reuse-values to helm upgrade
   --backup-dir <dir>      Directory for pre-upgrade stateful backups

@@ -252,15 +252,19 @@ verify_https_endpoint() {
   local host="$1"
   local path="${2:-/}"
   local expected_re="${3:-^(200|204|301|302|307|308)$}"
-  local tls_rc code
+  local content_type_re="${4:-}"
+  local tls_rc probe code ctype
   tls_rc="$(timeout 8 openssl s_client -connect "${host}:443" -servername "${host}" </dev/null 2>/dev/null | grep -E 'Verify return code:' | head -n1 | xargs || echo "TLS_ERR")"
-  code="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "https://${host}${path}" 2>/dev/null || true)"
+  probe="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}\t%{content_type}' "https://${host}${path}" 2>/dev/null || true)"
+  code="${probe%%$'\t'*}"
+  ctype="${probe#*$'\t'}"
   code="${code:-000}"
-  if [[ "${tls_rc}" == *"0 (ok)"* ]] && [[ "${code}" =~ ${expected_re} ]]; then
+  [[ "${probe}" == *$'\t'* ]] || ctype=""
+  if [[ "${tls_rc}" == *"0 (ok)"* ]] && [[ "${code}" =~ ${expected_re} ]] && { [[ -z "${content_type_re}" ]] || [[ "${ctype}" =~ ${content_type_re} ]]; }; then
     printf '[PASS] https://%s%s (HTTP %s, %s)\n' "${host}" "${path}" "${code}" "${tls_rc}"
     return 0
   else
-    printf '[FAIL] https://%s%s (HTTP %s, %s)\n' "${host}" "${path}" "${code}" "${tls_rc}" >&2
+    printf '[FAIL] https://%s%s (HTTP %s, content-type=%s, %s)\n' "${host}" "${path}" "${code}" "${ctype:-none}" "${tls_rc}" >&2
     return 1
   fi
 }
@@ -310,6 +314,83 @@ verify_registry_ready() {
       die "Loopback registry http://${reg}/v2/ is not reachable. Start a tunnel first: kubectl port-forward -n container-registry svc/registry 32000:5000 (or ssh -N -L 32000:127.0.0.1:32000 <node>)"
     fi
   fi
+}
+
+check_manifest_contracts() {
+  local rendered="$1"
+  local repo_dir="${2:-}"
+  command -v python3 >/dev/null 2>&1 || return 0
+
+  ANTEC_RENDERED_MANIFEST="${rendered}" python3 - "${SVC_NAME}" "${repo_dir}" <<'PY'
+import os
+import re
+import sys
+
+svc_name = sys.argv[1]
+repo_dir = sys.argv[2]
+raw = os.environ.get("ANTEC_RENDERED_MANIFEST", "")
+
+workload_kinds = {"Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod"}
+errors = []
+warnings = []
+
+has_any_nonroot = False
+has_any_uid = False
+has_db_env_or_envfrom = False
+
+for doc in re.split(r"(?m)^---\s*$", raw):
+    kind_m = re.search(r"(?m)^kind:\s*(\S+)", doc)
+    if not kind_m or kind_m.group(1) not in workload_kinds:
+        continue
+    name_m = re.search(r"(?m)^  name:\s*(\S+)", doc)
+    doc_name = f"{kind_m.group(1)}/{name_m.group(1) if name_m else svc_name}"
+
+    nonroot = bool(re.search(r"(?m)^\s*runAsNonRoot:\s*true\b", doc))
+    uids = [int(m.group(1)) for m in re.finditer(r"(?m)^\s*runAsUser:\s*(\d+)\b", doc)]
+    if nonroot:
+        has_any_nonroot = True
+    if any(u > 0 for u in uids):
+        has_any_uid = True
+
+    if nonroot and not any(u > 0 for u in uids):
+        errors.append(f"{doc_name}: sets runAsNonRoot: true without numeric runAsUser > 0")
+
+    if any(u > 0 for u in uids):
+        if re.search(r"(?ms)-\s*name:\s*HOME\s*\n\s*value:\s*[\"']?/root(?:/|[\"']?\s*$)", doc):
+            errors.append(f"{doc_name}: sets HOME=/root under non-root runAsUser {uids}")
+
+    if re.search(r"image:\s*[\"']?ghcr\.io/open-webui/open-webui:", doc) and any(u > 0 for u in uids):
+        if not re.search(r"\bWEBUI_SECRET_KEY(?:_FILE)?\b", doc):
+            errors.append(f"{doc_name}: open-webui with runAsUser > 0 requires WEBUI_SECRET_KEY or WEBUI_SECRET_KEY_FILE")
+
+    if re.search(r"\bDATABASE_URL\b|\benvFrom:", doc):
+        has_db_env_or_envfrom = True
+
+if repo_dir and os.path.isdir(repo_dir):
+    dockerfile = os.path.join(repo_dir, "Dockerfile")
+    if os.path.isfile(dockerfile):
+        with open(dockerfile, "r", encoding="utf-8", errors="replace") as fh:
+            users = re.findall(r"(?mi)^\s*USER\s+(\S+)", fh.read())
+        if users and users[-1].lower() not in ("root", "0"):
+            if not (has_any_nonroot and has_any_uid):
+                errors.append(
+                    f"{svc_name}: Dockerfile USER is '{users[-1]}' (non-root) but rendered manifest lacks runAsNonRoot: true + numeric runAsUser > 0"
+                )
+    db_file = os.path.join(repo_dir, "utils", "db", "db-service.ts")
+    if os.path.isfile(db_file):
+        with open(db_file, "r", encoding="utf-8", errors="replace") as fh:
+            if "DATABASE_URL" in fh.read() and not has_db_env_or_envfrom:
+                warnings.append(
+                    f"{svc_name}: app references DATABASE_URL in utils/db/db-service.ts, but rendered manifest defines no DATABASE_URL or envFrom"
+                )
+
+for w in warnings:
+    print(f"[WARN]  {w}", file=sys.stderr)
+if errors:
+    for e in errors:
+        print(f"[ERROR] Manifest contract failed: {e}", file=sys.stderr)
+    sys.exit(1)
+PY
 }
 
 log_post_deploy_snapshot() {
@@ -480,6 +561,8 @@ deploy_helm_service() {
   if printf '%s\n' "${rendered}" | grep -q '192\.168\.8\.103'; then
     die "Stale registry IP 192.168.8.103 found in rendered manifests for ${SVC_NAME}; expected ${ANTEC_REGISTRY:-localhost:32000}"
   fi
+
+  check_manifest_contracts "${rendered}" "${REPO_DIR_OVERRIDE:-${DEFAULT_REPO_DIR}}"
 
   local cluster_up=0
   if check_cluster_reachable; then

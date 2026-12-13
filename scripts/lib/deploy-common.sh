@@ -237,7 +237,7 @@ verify_ws_upgrade() {
     printf '[PASS] wss://%s/ endpoint reachable (HTTP %s, %s)\n' "${host}" "${code}" "${tls_rc}"
     return 0
   else
-    printf '[FAIL] wss://%s/ endpoint check failed (HTTP %s, %s)\n' "${host}" "${path:-/}" "${code}" "${tls_rc}" >&2
+    printf '[FAIL] wss://%s/ endpoint check failed (HTTP %s, %s)\n' "${host}" "${code}" "${tls_rc}" >&2
     return 1
   fi
 }
@@ -323,6 +323,9 @@ deploy_helm_service() {
   verify_kube_context
 
   if [[ -n "${BUILD_FN}" && "${SKIP_BUILD}" == "0" ]]; then
+    if [[ -e /.dockerenv ]] || ! docker info >/dev/null 2>&1; then
+      die "Docker daemon unavailable here (inside antec-sandbox, docker.sock is unmounted). Build & push on the host, then re-run with --skip-build."
+    fi
     "${BUILD_FN}"
   fi
 

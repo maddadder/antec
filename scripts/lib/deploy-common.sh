@@ -330,12 +330,29 @@ run_diagnose() {
     log_info "kubectl context: ${ctx}"
 
     if command -v helm >/dev/null 2>&1; then
-      log_info "--- helm list -A ---"
-      helm list -A 2>&1 || true
+      log_info "--- helm list -A --all ---"
+      helm list -A --all 2>&1 || true
     fi
 
     log_info "--- kubectl get pods,pvc,ingress,certificate,order,challenge -A ---"
     kubectl get pods,pvc,ingress,certificate,order,challenge -A 2>&1 || true
+
+    log_info "--- Non-Running pods in default (describe + logs) ---"
+    local bad_pods bad_pod
+    bad_pods="$(kubectl get pods -n default --no-headers 2>/dev/null | awk '$3 != "Running" && $3 != "Completed" {print $1}' || true)"
+    if [[ -n "${bad_pods}" ]]; then
+      while IFS= read -r bad_pod; do
+        [[ -n "${bad_pod}" ]] || continue
+        log_info ">>> kubectl describe pod ${bad_pod} -n default"
+        kubectl describe pod "${bad_pod}" -n default 2>&1 | redact_log_stream || true
+        log_info ">>> kubectl logs ${bad_pod} -n default --all-containers --previous --tail=60"
+        kubectl logs "${bad_pod}" -n default --all-containers --previous --tail=60 2>&1 | redact_log_stream || true
+        log_info ">>> kubectl logs ${bad_pod} -n default --all-containers --tail=60 (current)"
+        kubectl logs "${bad_pod}" -n default --all-containers --tail=60 2>&1 | redact_log_stream || true
+      done <<< "${bad_pods}"
+    else
+      log_info "All pods in default are Running/Completed"
+    fi
 
     log_info "--- Recent cluster Warning events ---"
     kubectl get events -A --field-selector type=Warning --sort-by='.lastTimestamp' 2>&1 | tail -n 30 || true
@@ -447,8 +464,8 @@ deploy_helm_service() {
   fi
 
   local render_args=("${helm_args[@]}")
-  if [[ "${has_local_values}" == "0" && "${APPLY}" == "0" && "${#DRY_RUN_PLACEHOLDER_ARGS[@]}" -gt 0 ]]; then
-    log_info "No values.local.yaml present; using dry-run-only placeholders for lint/template"
+  if [[ "${has_local_values}" == "0" && ( "${APPLY}" == "0" || "${REUSE_VALUES}" == "1" ) && "${#DRY_RUN_PLACEHOLDER_ARGS[@]}" -gt 0 ]]; then
+    log_info "No values.local.yaml present; using lint/template placeholders (not passed to helm upgrade)"
     render_args+=("${DRY_RUN_PLACEHOLDER_ARGS[@]}")
   fi
 

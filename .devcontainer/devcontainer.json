@@ -1,0 +1,21 @@
+{
+  "name": "antec-sandbox",
+  "dockerComposeFile": ["docker-compose.yml"],
+  "service": "antec-sandbox",
+  "workspaceFolder": "/home/antec/workspace/antec",
+  "remoteUser": "antec",
+  "shutdownAction": "stopCompose",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-kubernetes-tools.vscode-kubernetes-tools",
+        "timonwong.shellcheck",
+        "redhat.vscode-yaml"
+      ],
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash",
+        "files.eol": "\n"
+      }
+    }
+  }
+}

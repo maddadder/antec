@@ -5,7 +5,7 @@ All scripts default to dry-run (`helm lint`, `helm template`, and `kubectl diff`
 Host-vs-Sandbox Split (`antec-sandbox`):
 - `~/git/antec/.devcontainer/` runs `antec-sandbox` with `helm`, `kubectl`, `shellcheck`, `node`, `python3`, and `git`, with `/var/run/docker.sock` intentionally unmounted and zero shared mounts/networks with Nostr/Marmot sandboxes.
 - Run `helm` / `kubectl` / `shellcheck` / dry-run checks inside `antec-sandbox` (with zero production keys staged).
-- Run `docker build`, `docker push` (to `192.168.8.103:32000`), and `--apply` / `diagnose` on the host with ephemeral credentials, then scrub keys and hand back only the redacted `logs/deploy-<ts>.log` for post-deploy verification.
+- Run `docker build`, `docker push` (to `192.168.5.50:32000`), and `--apply` / `diagnose` on the host with ephemeral credentials, then scrub keys and hand back only the redacted `logs/deploy-<ts>.log` for post-deploy verification.
 
 Kubeconfig Resolution & Permissions:
 - `init_ephemeral_auth` resolves the active kubeconfig in precedence order:

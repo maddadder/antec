@@ -4,7 +4,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/deploy-common.sh"
 SVC_NAME="paintedravendesign-shopstr"
 CHART_NAME="paintedravendesign-shopstr"
 DEFAULT_REPO_DIR="${ANTEC_REPO_BASE:-$([[ -d /home/antec/workspace/paintedravendesign-shopstr ]] && echo /home/antec/workspace || echo "${HOME}/git")}/paintedravendesign-shopstr"
-IMAGE_REPO="192.168.8.103:32000/paintedravendesign-shopstr"
+IMAGE_REPO="${ANTEC_REGISTRY:-192.168.5.50:32000}/paintedravendesign-shopstr"
 
 build_prd_shopstr() {
   local repo_dir="${REPO_DIR_OVERRIDE:-${DEFAULT_REPO_DIR}}"

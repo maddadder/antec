@@ -44,3 +44,4 @@ charts/*/values.local.yml
 ingest.token
 .worktrees/
 .devcontainer/.env.hermes
+logs/

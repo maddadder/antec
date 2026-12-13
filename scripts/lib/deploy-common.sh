@@ -9,9 +9,11 @@ IFS=$'\n\t'
 ANTEC_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CHARTS_ROOT="${ANTEC_ROOT}/charts"
 DIAG_SCRIPT="${ANTEC_ROOT}/scripts/diag-readonly.sh"
+LOG_DIR="${ANTEC_LOG_DIR:-${ANTEC_ROOT}/logs}"
+ANTEC_LOG_OWNER=0
 
 # Defaults (overridden by CLI flags or per-service scripts)
-ACTION="deploy"            # deploy | rollback | verify
+ACTION="deploy"            # deploy | rollback | verify | diagnose
 APPLY=0                    # 0 = dry-run (default), 1 = mutate cluster/registry
 TAG_OVERRIDE=""
 REPO_DIR_OVERRIDE=""
@@ -44,6 +46,34 @@ log_warn()  { printf '[WARN]  %s\n' "$*" >&2; }
 log_err()   { printf '[ERROR] %s\n' "$*" >&2; }
 die()       { log_err "$*"; exit 1; }
 
+redact_log_stream() {
+  sed -u -E \
+    -e 's/Bearer [^"[:space:]]+/Bearer [REDACTED]/g' \
+    -e 's/([Aa]uthorization:[[:space:]]*)[^[:space:]]+/\1[REDACTED]/g' \
+    -e 's/AKIA[0-9A-Z]{16}/[REDACTED_AWS_KEY]/g' \
+    -e 's/(ghp_|github_pat_|sk-)[A-Za-z0-9_-]{12,}/[REDACTED_TOKEN]/g' \
+    -e 's/(https?:\/\/)[^:@\/[:space:]]+:[^@\/[:space:]]+@/\1[REDACTED]@/g' \
+    -e 's/([Pp]assword|[Pp]asswd|[Ss]ecret|[Tt]oken|api[_-]?key|accessKey|secretKey|privateKey|client-key-data|client-certificate-data|certificate-authority-data|token-id)([[:space:]]*[:=][[:space:]]*)[^[:space:]"'\'']+/\1\2[REDACTED]/g' \
+    -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\[REDACTED_PRIVATE_KEY]'
+}
+
+init_deploy_log() {
+  if [[ "${ANTEC_NO_LOG:-0}" == "1" ]]; then
+    return 0
+  fi
+  if [[ -z "${ANTEC_LOG_ACTIVE:-}" ]]; then
+    mkdir -p "${LOG_DIR}"
+    if [[ -z "${ANTEC_LOG_FILE:-}" ]]; then
+      ANTEC_LOG_FILE="${LOG_DIR}/deploy-$(date -u +%Y%m%dT%H%M%SZ).log"
+    fi
+    export ANTEC_LOG_FILE
+    export ANTEC_LOG_ACTIVE=1
+    ANTEC_LOG_OWNER=1
+    exec > >(tee >(redact_log_stream >> "${ANTEC_LOG_FILE}")) 2>&1
+    log_info "Logging (secret-redacted) to ${ANTEC_LOG_FILE}"
+  fi
+}
+
 antec_cleanup_ephemeral() {
   if [[ "${ANTEC_EPHEMERAL_CLEANUP:-0}" == "1" ]]; then
     if [[ -n "${ANTEC_EPHEMERAL_KUBECONFIG:-}" && -f "${ANTEC_EPHEMERAL_KUBECONFIG}" ]]; then
@@ -54,6 +84,10 @@ antec_cleanup_ephemeral() {
       rm -rf "${ANTEC_EPHEMERAL_DOCKER_CONFIG}"
       log_info "Removed ephemeral docker config: ${ANTEC_EPHEMERAL_DOCKER_CONFIG}"
     fi
+  fi
+  if [[ "${ANTEC_LOG_OWNER}" == "1" ]]; then
+    exec 1>&- 2>&-
+    sleep 0.1
   fi
 }
 trap antec_cleanup_ephemeral EXIT
@@ -87,6 +121,7 @@ Options:
   --allow-dirty           Allow docker build from dirty git working tree
   --rollback <rev>        Roll back Helm release to revision <rev>
   --verify                Run post-deploy endpoint verification only
+  --diagnose              Capture read-only cluster/cert/ollama TLS snapshot into log
   --namespace <ns>        Kubernetes namespace (default: ${NAMESPACE})
   --release <name>        Helm release name (default: ${SVC_NAME})
   --expected-context <re> Regex/substring for allowed kubectl context (default: ${EXPECTED_CONTEXT})
@@ -111,6 +146,7 @@ parse_deploy_args() {
       --allow-dirty)       ALLOW_DIRTY=1; shift ;;
       --rollback)          ACTION="rollback"; ROLLBACK_REV="${2:?--rollback requires a revision}"; shift 2 ;;
       --verify)            ACTION="verify"; shift ;;
+      --diagnose)          ACTION="diagnose"; shift ;;
       --namespace)         NAMESPACE="${2:?--namespace requires a value}"; shift 2 ;;
       --release)           RELEASE_NAME="${2:?--release requires a value}"; shift 2 ;;
       --expected-context)  EXPECTED_CONTEXT="${2:?--expected-context requires a value}"; shift 2 ;;
@@ -176,13 +212,17 @@ backup_sqlite_pod() {
   log_info "Backing up ${pod}:${container_db_path} -> ${out_file}"
   if kubectl exec -n "${NAMESPACE}" "${pod}" -- sh -c "command -v sqlite3 >/dev/null 2>&1 && sqlite3 '${container_db_path}' '.backup /tmp/antec-backup.db' && cat /tmp/antec-backup.db && rm -f /tmp/antec-backup.db" > "${out_file}" 2>/dev/null; then
     chmod 600 "${out_file}"
-    log_info "SQLite backup saved (${out_file})"
+    local sz
+    sz="$(stat -c '%s' "${out_file}" 2>/dev/null || wc -c < "${out_file}")"
+    log_info "SQLite backup saved: ${out_file} (${sz} bytes)"
   else
     log_warn "sqlite3 not in container or DB missing at ${container_db_path}; trying raw tar copy"
     if kubectl exec -n "${NAMESPACE}" "${pod}" -- tar cf - -C "$(dirname "${container_db_path}")" "$(basename "${container_db_path}")" > "${out_file%.sqlite.bak}.tar" 2>/dev/null; then
       rm -f "${out_file}"
       chmod 600 "${out_file%.sqlite.bak}.tar"
-      log_info "Raw tar backup saved (${out_file%.sqlite.bak}.tar)"
+      local sz
+      sz="$(stat -c '%s' "${out_file%.sqlite.bak}.tar" 2>/dev/null || wc -c < "${out_file%.sqlite.bak}.tar")"
+      log_info "Raw tar backup saved: ${out_file%.sqlite.bak}.tar (${sz} bytes)"
     else
       rm -f "${out_file}" "${out_file%.sqlite.bak}.tar"
       log_warn "Could not back up ${container_db_path} from ${pod}; continuing cautiously"
@@ -196,7 +236,8 @@ verify_https_endpoint() {
   local expected_re="${3:-^(200|204|301|302|307|308)$}"
   local tls_rc code
   tls_rc="$(timeout 8 openssl s_client -connect "${host}:443" -servername "${host}" </dev/null 2>/dev/null | grep -E 'Verify return code:' | head -n1 | xargs || echo "TLS_ERR")"
-  code="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "https://${host}${path}" 2>/dev/null || echo "000")"
+  code="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "https://${host}${path}" 2>/dev/null || true)"
+  code="${code:-000}"
   if [[ "${tls_rc}" == *"0 (ok)"* ]] && [[ "${code}" =~ ${expected_re} ]]; then
     printf '[PASS] https://%s%s (HTTP %s, %s)\n' "${host}" "${path}" "${code}" "${tls_rc}"
     return 0
@@ -232,7 +273,8 @@ verify_ws_upgrade() {
   local host="$1"
   local tls_rc code
   tls_rc="$(timeout 8 openssl s_client -connect "${host}:443" -servername "${host}" </dev/null 2>/dev/null | grep -E 'Verify return code:' | head -n1 | xargs || echo "TLS_ERR")"
-  code="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "https://${host}/" 2>/dev/null || echo "000")"
+  code="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "https://${host}/" 2>/dev/null || true)"
+  code="${code:-000}"
   if [[ "${tls_rc}" == *"0 (ok)"* ]] && [[ "${code}" =~ ^(101|200|400|426)$ ]]; then
     printf '[PASS] wss://%s/ endpoint reachable (HTTP %s, %s)\n' "${host}" "${code}" "${tls_rc}"
     return 0
@@ -242,12 +284,72 @@ verify_ws_upgrade() {
   fi
 }
 
+log_post_deploy_snapshot() {
+  log_info "--- Post-deploy snapshot (ns=${NAMESPACE}) ---"
+  kubectl get pods,certificates,ingress -n "${NAMESPACE}" -o wide 2>&1 || true
+  log_info "--- Recent warning events (ns=${NAMESPACE}) ---"
+  kubectl get events -n "${NAMESPACE}" --field-selector type=Warning --sort-by='.lastTimestamp' 2>&1 | tail -n 20 || true
+}
+
+run_diagnose() {
+  init_deploy_log
+  init_ephemeral_auth
+  log_info "=== Read-only cluster & TLS diagnostics ($(date -u +%Y-%m-%dT%H:%M:%SZ)) ==="
+
+  if check_cluster_reachable; then
+    local ctx
+    ctx="$(kubectl config current-context 2>/dev/null || echo "unknown")"
+    log_info "kubectl context: ${ctx}"
+
+    if command -v helm >/dev/null 2>&1; then
+      log_info "--- helm list -A ---"
+      helm list -A 2>&1 || true
+    fi
+
+    log_info "--- kubectl get pods,pvc,ingress,certificate,order,challenge -A ---"
+    kubectl get pods,pvc,ingress,certificate,order,challenge -A 2>&1 || true
+
+    log_info "--- Recent cluster Warning events ---"
+    kubectl get events -A --field-selector type=Warning --sort-by='.lastTimestamp' 2>&1 | tail -n 30 || true
+
+    log_info "--- ollama.dankapps.app / dankapps-app-gcloud-dns-tls cluster state ---"
+    kubectl get ingress -A -o wide 2>&1 | grep -E 'NAMESPACE|ollama|open-webui|dankapps' || true
+    kubectl describe ingress open-webui -n default 2>&1 || true
+    kubectl describe certificate dankapps-app-gcloud-dns-tls -A 2>&1 || true
+    kubectl get secret dankapps-app-gcloud-dns-tls -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{"\ttype="}{.type}{"\n"}{end}' 2>&1 || true
+    local cert_b64
+    cert_b64="$(kubectl get secret dankapps-app-gcloud-dns-tls -n default -o jsonpath='{.data.tls\.crt}' 2>/dev/null || true)"
+    if [[ -n "${cert_b64}" ]]; then
+      log_info "--- secret/dankapps-app-gcloud-dns-tls (default) public cert info ---"
+      printf '%s' "${cert_b64}" | base64 -d 2>/dev/null | openssl x509 -noout -subject -issuer -dates -ext subjectAltName 2>&1 || true
+    else
+      log_warn "secret/dankapps-app-gcloud-dns-tls not found or empty in namespace default"
+    fi
+  else
+    log_warn "Cluster unreachable; skipping in-cluster kubectl/helm snapshot"
+  fi
+
+  log_info "--- External TLS probe: ollama.dankapps.app:443 ---"
+  local sclient_out
+  sclient_out="$(timeout 8 openssl s_client -connect ollama.dankapps.app:443 -servername ollama.dankapps.app </dev/null 2>/dev/null || true)"
+  printf '%s\n' "${sclient_out}" | grep -E 'Verify return code:|subject=|issuer=' || true
+  printf '%s\n' "${sclient_out}" | openssl x509 -noout -subject -issuer -dates -ext subjectAltName 2>/dev/null || true
+  log_info "--- External HTTP probe: https://ollama.dankapps.app/ ---"
+  curl -sSI --max-time 8 https://ollama.dankapps.app/ 2>&1 | head -n 15 || true
+}
+
 deploy_helm_service() {
+  init_deploy_log
   init_ephemeral_auth
   require_cmd helm
 
   local chart_dir="${CHARTS_ROOT}/${CHART_NAME}"
   [[ -d "${chart_dir}" ]] || die "Chart directory not found: ${chart_dir}"
+
+  if [[ "${ACTION}" == "diagnose" ]]; then
+    run_diagnose
+    return 0
+  fi
 
   if [[ "${ACTION}" == "verify" ]]; then
     if [[ -n "${VERIFY_FN}" ]]; then
@@ -346,6 +448,18 @@ deploy_helm_service() {
     log_info "Captured previous Helm revision for ${RELEASE_NAME}: ${prev_rev}"
   fi
 
+  log_info "Running pre-apply kubectl diff summary for ${RELEASE_NAME}..."
+  local diff_out diff_rc=0
+  diff_out="$(printf '%s\n' "${rendered}" | kubectl diff -n "${NAMESPACE}" -f - 2>&1)" || diff_rc=$?
+  if [[ "${diff_rc}" -eq 0 ]]; then
+    log_info "kubectl diff summary: no changes (rc=0)"
+  elif [[ "${diff_rc}" -eq 1 ]]; then
+    log_info "kubectl diff summary: changes detected (rc=1)"
+    printf '%s\n' "${diff_out}" | grep -E '^(diff |--- |\+\+\+ |@@ )' | head -n 40 || true
+  else
+    log_warn "kubectl diff returned rc=${diff_rc} (continuing with helm upgrade)"
+  fi
+
   if [[ -n "${STATEFUL_BACKUP_FN}" ]]; then
     "${STATEFUL_BACKUP_FN}"
   fi
@@ -359,6 +473,7 @@ deploy_helm_service() {
   log_info "Deploying ${RELEASE_NAME} (ns=${NAMESPACE})..."
   if ! helm "${upgrade_args[@]}"; then
     log_err "Helm upgrade failed for ${RELEASE_NAME}"
+    log_post_deploy_snapshot
     if [[ -n "${prev_rev}" ]]; then
       if [[ "${ANTEC_AUTO_ROLLBACK:-0}" == "1" ]]; then
         log_warn "Auto-rolling back ${RELEASE_NAME} to revision ${prev_rev}"
@@ -371,6 +486,7 @@ deploy_helm_service() {
   fi
 
   log_info "Deployment succeeded for ${RELEASE_NAME}"
+  log_post_deploy_snapshot
   if [[ -n "${VERIFY_FN}" ]]; then
     "${VERIFY_FN}"
   fi

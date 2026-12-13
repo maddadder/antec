@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/deploy-common.sh"
+
+SVC_NAME="paintedravendesign-shopstr"
+CHART_NAME="paintedravendesign-shopstr"
+DEFAULT_REPO_DIR="${HOME}/git/paintedravendesign-shopstr"
+IMAGE_REPO="192.168.8.103:32000/paintedravendesign-shopstr"
+
+build_prd_shopstr() {
+  local repo_dir="${REPO_DIR_OVERRIDE:-${DEFAULT_REPO_DIR}}"
+  local tag="${TAG_OVERRIDE:-$(awk '/^appVersion:/ {gsub(/["'\'' ]/, "", $2); print $2}' "${CHARTS_ROOT}/${CHART_NAME}/Chart.yaml")}"
+  [[ -d "${repo_dir}/.git" ]] || die "Repo not found: ${repo_dir}"
+  if [[ "${ALLOW_DIRTY}" == "0" && -n "$(git -C "${repo_dir}" status --porcelain)" ]]; then
+    die "Dirty git working tree in ${repo_dir} (commit or pass --allow-dirty)"
+  fi
+  require_cmd npm
+  require_cmd docker
+  log_info "Running type-check & tests in ${repo_dir}..."
+  (cd "${repo_dir}" && npm run type-check && npx jest components/__tests__/dynamic-meta-head.test.tsx)
+  log_info "Building & pushing ${IMAGE_REPO}:${tag}..."
+  docker build -t "${IMAGE_REPO}:${tag}" "${repo_dir}"
+  docker push "${IMAGE_REPO}:${tag}"
+}
+
+verify_prd_shopstr() {
+  verify_https_endpoint "paintedravendesign.com" "/"
+}
+
+BUILD_FN="build_prd_shopstr"
+VERIFY_FN="verify_prd_shopstr"
+
+parse_deploy_args "$@"
+deploy_helm_service

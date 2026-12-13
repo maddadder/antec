@@ -3,7 +3,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: antec-sandbox
     init: true
     security_opt:
       - no-new-privileges:true
@@ -17,11 +16,16 @@ services:
     volumes:
       - ..:/home/antec/workspace/antec:rw
       - antec-npm-cache:/home/antec/.npm:rw
+      - antec-hermes-home:/home/antec/.hermes:rw
     tmpfs:
       - /tmp:rw,nosuid,nodev,mode=1777
       - /home/antec/.kube:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700
+    env_file:
+      - path: .env.hermes
+        required: false
     environment:
       - HOME=/home/antec
+      - HERMES_HOME=/home/antec/.hermes
       - ANTEC_SANDBOX=1
     command: ["sleep", "infinity"]
 
@@ -31,3 +35,4 @@ networks:
 
 volumes:
   antec-npm-cache:
+  antec-hermes-home:

@@ -33,10 +33,16 @@ RUN KUBECTL_VER="$(curl -fsSL https://dl.k8s.io/release/stable.txt)" \
 # helm v3/v4 via official installer
 RUN curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
 
+# Pinned Hermes Agent (isolated; no marmot/wn-agent/open-brain)
+COPY install-hermes.sh /tmp/install-hermes.sh
+RUN chmod 0755 /tmp/install-hermes.sh \
+  && /tmp/install-hermes.sh /opt/hermes-agent \
+  && rm -f /tmp/install-hermes.sh
+
 # Non-root operator user (UID/GID 1000)
 RUN groupadd --gid 1000 antec \
   && useradd --uid 1000 --gid 1000 -m -s /bin/bash antec \
-  && mkdir -p /home/antec/workspace/antec \
+  && mkdir -p /home/antec/workspace/antec /home/antec/.hermes /home/antec/.kube \
   && chown -R antec:antec /home/antec
 
 USER antec

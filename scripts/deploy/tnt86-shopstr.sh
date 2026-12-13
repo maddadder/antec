@@ -24,7 +24,10 @@ build_tnt86_shopstr() {
 }
 
 verify_tnt86_shopstr() {
-  verify_https_endpoint "tnt86.com" "/"
+  local rc=0
+  verify_https_endpoint "tnt86.com" "/" || rc=1
+  verify_https_endpoint "tnt86.com" "/api/storefront/lookup?domain=tnt86.com" "^(200|404)$" || rc=1
+  return "${rc}"
 }
 
 BUILD_FN="build_tnt86_shopstr"

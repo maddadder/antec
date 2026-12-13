@@ -15,7 +15,7 @@ ollama:
         - ALL
   extraEnv:
     - name: HOME
-      value: /root
+      value: /tmp
   resources:
     requests:
       cpu: "100m"

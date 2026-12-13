@@ -1,6 +1,28 @@
 ollama:
+  serviceAccount:
+    automount: false
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+  extraEnv:
+    - name: HOME
+      value: /root
   resources:
+    requests:
+      cpu: "100m"
+      memory: "256Mi"
     limits:
+      cpu: "1000m"
+      memory: "1Gi"
       nvidia.com/gpu: "0"
   service:
     type: ClusterIP
@@ -29,11 +51,58 @@ ollamaUrls:
   - https://ollama-api.dankapps.app/
 
 resources:
+  requests:
+    cpu: "250m"
+    memory: "512Mi"
   limits:
-    nvidia.com/gpu: 1  # GPU requirement
+    cpu: "2000m"
+    memory: "2Gi"
+
+copyAppData:
+  resources:
+    requests:
+      cpu: "50m"
+      memory: "64Mi"
+    limits:
+      cpu: "250m"
+      memory: "256Mi"
+
+pipelines:
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "256Mi"
+    limits:
+      cpu: "500m"
+      memory: "1Gi"
+
 tika:
   # -- Automatically install Apache Tika to extend Open WebUI
   enabled: true
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+    readOnlyRootFilesystem: true
+    runAsGroup: 35002
+    runAsNonRoot: true
+    runAsUser: 35002
 
 service:
   type: LoadBalancer
@@ -98,3 +167,67 @@ extraResources:
           ports:
             - protocol: TCP
               port: 8080
+  - apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: open-webui-ollama
+      namespace: default
+    spec:
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: ollama
+          app.kubernetes.io/instance: open-webui
+      policyTypes:
+        - Ingress
+      ingress:
+        - from:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: ingress-nginx
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: ingress
+            - podSelector: {}
+          ports:
+            - protocol: TCP
+              port: 11434
+  - apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: open-webui-pipelines
+      namespace: default
+    spec:
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: pipelines
+          app.kubernetes.io/instance: open-webui
+      policyTypes:
+        - Ingress
+      ingress:
+        - from:
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: open-webui
+          ports:
+            - protocol: TCP
+              port: 9099
+  - apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: open-webui-tika
+      namespace: default
+    spec:
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: tika
+          app.kubernetes.io/instance: open-webui
+      policyTypes:
+        - Ingress
+      ingress:
+        - from:
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: open-webui
+          ports:
+            - protocol: TCP
+              port: 9998

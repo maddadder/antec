@@ -4,7 +4,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/deploy-common.sh"
 SVC_NAME="tnt86-shopstr"
 CHART_NAME="tnt86-shopstr"
 DEFAULT_REPO_DIR="${ANTEC_REPO_BASE:-$([[ -d /home/antec/workspace/tnt86-shopstr ]] && echo /home/antec/workspace || echo "${HOME}/git")}/tnt86-shopstr"
-IMAGE_REPO="${ANTEC_REGISTRY:-192.168.5.50:32000}/tnt86-shopstr"
+IMAGE_REPO="${ANTEC_REGISTRY:-localhost:32000}/tnt86-shopstr"
 
 build_tnt86_shopstr() {
   local repo_dir="${REPO_DIR_OVERRIDE:-${DEFAULT_REPO_DIR}}"
@@ -19,6 +19,7 @@ build_tnt86_shopstr() {
   (cd "${repo_dir}" && npm run type-check && npm run lint)
   log_info "Building & pushing ${IMAGE_REPO}:${tag}..."
   docker build -t "${IMAGE_REPO}:${tag}" "${repo_dir}"
+  verify_registry_ready "${IMAGE_REPO}"
   docker push "${IMAGE_REPO}:${tag}"
 }
 

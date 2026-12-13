@@ -43,6 +43,12 @@ service:
   type: ClusterIP
   port: 3000
 
+database:
+  host: shopstr-pg
+  port: 5432
+  name: paintedravendesign_shopstr
+  secretName: paintedravendesign-shopstr.shopstr-pg.credentials.postgresql.acid.zalan.do
+
 resources:
   requests:
     cpu: 50m

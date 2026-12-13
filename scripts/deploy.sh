@@ -9,6 +9,7 @@ source "${SCRIPT_DIR}/lib/deploy-common.sh"
 APP_SERVICES=(
   tnt86-nostr-rs-relay
   paintedravendesign-nostr-rs-relay
+  shopstr-postgres
   tnt86-shopstr
   paintedravendesign-shopstr
   whisper-live

@@ -449,6 +449,10 @@ deploy_helm_service() {
   rendered="$(helm template "${RELEASE_NAME}" "${chart_dir}" -n "${NAMESPACE}" "${render_args[@]}")"
   printf '%s\n' "${rendered}" >/dev/null
 
+  if printf '%s\n' "${rendered}" | grep -q '192\.168\.8\.103'; then
+    die "Stale registry IP 192.168.8.103 found in rendered manifests for ${SVC_NAME}; expected ${ANTEC_REGISTRY:-192.168.5.50:32000}"
+  fi
+
   local cluster_up=0
   if check_cluster_reachable; then
     cluster_up=1

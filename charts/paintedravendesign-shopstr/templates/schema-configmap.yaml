@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: shopstr-schema
+  name: {{ include "paintedravendesign-shopstr.fullname" . }}-schema
 data:
   init.sql: |
     CREATE TABLE IF NOT EXISTS profile_events (

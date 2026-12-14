@@ -377,20 +377,34 @@ def extract_k8s_refs(raw_yaml: str) -> List[Tuple[str, str]]:
 
 
 def record_tracked_resources(raw_yaml: str, svc_name: str, default_ns: str, track_file: str) -> None:
-    """Append tracked (svc, kind, namespace, name) rows for cross-chart uniqueness checks."""
+    """Append tracked resource rows and cross-chart producer/consumer edges."""
     with open(track_file, "a", encoding="utf-8") as fh:
         for doc in yaml.safe_load_all(raw_yaml):
             if not isinstance(doc, dict):
                 continue
             kind = doc.get("kind")
-            if kind not in TRACKED_RESOURCE_KINDS:
-                continue
             meta = doc.get("metadata") or {}
             name = meta.get("name")
-            if not name:
-                continue
             ns = meta.get("namespace") or default_ns
-            fh.write(f"{svc_name}\t{kind}\t{ns}\t{name}\n")
+            spec = doc.get("spec") or {}
+
+            if kind in TRACKED_RESOURCE_KINDS and name:
+                fh.write(f"{svc_name}\t{kind}\t{ns}\t{name}\n")
+
+            if kind == "Certificate" and spec.get("secretName"):
+                fh.write(f"EDGE\tPRODUCER\t{svc_name}\tTLS_SECRET\t{ns}\t{spec['secretName']}\n")
+            elif kind == "postgresql" and name:
+                for user in (spec.get("users") or {}):
+                    cred = f"{str(user).replace('_', '-')}.{name}.credentials.postgresql.acid.zalan.do"
+                    fh.write(f"EDGE\tPRODUCER\t{svc_name}\tPG_CRED\t{ns}\t{cred}\n")
+            elif kind == "Ingress":
+                for tls in (spec.get("tls") or []):
+                    if isinstance(tls, dict) and tls.get("secretName"):
+                        fh.write(f"EDGE\tCONSUMER\t{svc_name}\tTLS_SECRET\t{ns}\t{tls['secretName']}\n")
+
+            for ref_kind, ref_name in extract_k8s_refs(yaml.safe_dump(doc)):
+                if ref_kind == "secret" and ref_name.endswith(".credentials.postgresql.acid.zalan.do"):
+                    fh.write(f"EDGE\tCONSUMER\t{svc_name}\tPG_CRED\t{ns}\t{ref_name}\n")
 
 
 def check_cross_chart_collisions(track_file: str) -> List[str]:
@@ -402,7 +416,7 @@ def check_cross_chart_collisions(track_file: str) -> List[str]:
     with open(track_file, "r", encoding="utf-8") as fh:
         for line in fh:
             line = line.rstrip("\n")
-            if not line:
+            if not line or line.startswith("EDGE\t"):
                 continue
             svc, kind, ns, name = line.split("\t", 3)
             key = (kind, ns, name)
@@ -412,6 +426,33 @@ def check_cross_chart_collisions(track_file: str) -> List[str]:
                 )
             else:
                 seen[key] = svc
+    return errors
+
+
+def check_cross_chart_edges(track_file: str) -> List[str]:
+    """Verify cross-chart producer/consumer edges (TLS secrets, Zalando PG credentials)."""
+    if not os.path.isfile(track_file):
+        return []
+    producers: Dict[str, Set[Tuple[str, str]]] = {}
+    consumers: List[Tuple[str, str, str, str]] = []
+    with open(track_file, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line.startswith("EDGE\t"):
+                continue
+            _, role, svc, edge_type, ns, val = line.split("\t", 5)
+            if role == "PRODUCER":
+                producers.setdefault(edge_type, set()).add((ns, val))
+            elif role == "CONSUMER":
+                consumers.append((svc, edge_type, ns, val))
+    errors: List[str] = []
+    for svc, edge_type, ns, val in consumers:
+        if edge_type not in producers:
+            continue
+        if (ns, val) not in producers[edge_type]:
+            errors.append(
+                f"{svc}: dangling {edge_type} '{val}' in namespace '{ns}' (no matching producer in plan)"
+            )
     return errors
 
 
@@ -480,6 +521,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_collide = sub.add_parser("check-collisions")
     p_collide.add_argument("--track-file", required=True)
 
+    p_edges = sub.add_parser("check-edges")
+    p_edges.add_argument("--track-file", required=True)
+
     p_fast = sub.add_parser("fast-fail-pods")
     p_fast.add_argument("--start-ts", type=int, required=True)
 
@@ -513,6 +557,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.cmd == "check-collisions":
         errors = check_cross_chart_collisions(args.track_file)
+        if errors:
+            for err in errors:
+                print(f"[ERROR] {err}", file=sys.stderr)
+            return 1
+        return 0
+
+    if args.cmd == "check-edges":
+        errors = check_cross_chart_edges(args.track_file)
         if errors:
             for err in errors:
                 print(f"[ERROR] {err}", file=sys.stderr)

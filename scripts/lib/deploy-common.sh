@@ -303,17 +303,24 @@ verify_nip11() {
 
 verify_ws_upgrade() {
   local host="$1"
-  local tls_rc code
+  local max_attempts="${ANTEC_VERIFY_RETRIES:-4}"
+  local attempt=1 tls_rc code
   tls_rc="$(timeout 8 openssl s_client -connect "${host}:443" -servername "${host}" </dev/null 2>/dev/null | grep -E 'Verify return code:' | head -n1 | xargs || echo "TLS_ERR")"
-  code="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "https://${host}/" 2>/dev/null || true)"
-  code="${code:-000}"
-  if [[ "${tls_rc}" == *"0 (ok)"* ]] && [[ "${code}" =~ ^(101|200|400|426)$ ]]; then
-    printf '[PASS] wss://%s/ endpoint reachable (HTTP %s, %s)\n' "${host}" "${code}" "${tls_rc}"
-    return 0
-  else
+  while true; do
+    code="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "https://${host}/" 2>/dev/null || true)"
+    code="${code:-000}"
+    if [[ "${tls_rc}" == *"0 (ok)"* ]] && [[ "${code}" =~ ^(101|200|400|426)$ ]]; then
+      printf '[PASS] wss://%s/ endpoint reachable (HTTP %s, %s)\n' "${host}" "${code}" "${tls_rc}"
+      return 0
+    fi
+    if (( attempt < max_attempts )) && [[ "${code}" =~ ^(000|502|503|504)$ ]]; then
+      attempt=$((attempt + 1))
+      sleep 4
+      continue
+    fi
     printf '[FAIL] wss://%s/ endpoint check failed (HTTP %s, %s)\n' "${host}" "${code}" "${tls_rc}" >&2
     return 1
-  fi
+  done
 }
 
 verify_registry_ready() {

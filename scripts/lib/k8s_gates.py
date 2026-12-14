@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Static and runtime Kubernetes manifest/pod gate checks for antec deploy scripts."""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import sys
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+import yaml
+
+WORKLOAD_KINDS = {"Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod"}
+TRACKED_RESOURCE_KINDS = {"ConfigMap", "Secret", "Service", "Deployment", "StatefulSet", "Ingress"}
+FAST_FAIL_REASONS = {
+    "CrashLoopBackOff",
+    "CreateContainerConfigError",
+    "ImagePullBackOff",
+    "ErrImagePull",
+    "InvalidImageName",
+}
+STALE_STS_REASONS = {"CrashLoopBackOff", "Error", "CreateContainerConfigError"}
+
+
+def _as_int_port(val: Any) -> Optional[int]:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, str) and val.isdigit():
+        return int(val)
+    return None
+
+
+def _iter_pod_specs(doc: Dict[str, Any]) -> List[Dict[str, Any]]:
+    kind = doc.get("kind")
+    spec = doc.get("spec") or {}
+    if kind == "Pod":
+        return [spec] if isinstance(spec, dict) else []
+    if kind == "CronJob":
+        tpl = ((spec.get("jobTemplate") or {}).get("spec") or {}).get("template") or {}
+        ps = tpl.get("spec")
+        return [ps] if isinstance(ps, dict) else []
+    tpl = spec.get("template") or {}
+    ps = tpl.get("spec")
+    return [ps] if isinstance(ps, dict) else []
+
+
+def _collect_security_uids(pod_spec: Dict[str, Any]) -> Tuple[bool, List[int]]:
+    nonroot = False
+    uids: List[int] = []
+
+    def inspect_sc(sc: Any) -> None:
+        nonlocal nonroot
+        if not isinstance(sc, dict):
+            return
+        if sc.get("runAsNonRoot") is True:
+            nonroot = True
+        uid = sc.get("runAsUser")
+        if isinstance(uid, int) and not isinstance(uid, bool):
+            uids.append(uid)
+
+    inspect_sc(pod_spec.get("securityContext"))
+    for c in (pod_spec.get("containers") or []) + (pod_spec.get("initContainers") or []):
+        if isinstance(c, dict):
+            inspect_sc(c.get("securityContext"))
+    return nonroot, uids
+
+
+def check_manifest_contracts(
+    raw_yaml: str,
+    svc_name: str,
+    repo_dir: str = "",
+    target_tag: str = "",
+) -> Tuple[List[str], List[str], List[str]]:
+    """Return (errors, warnings, infos) for rendered Helm manifests."""
+    errors: List[str] = []
+    warnings: List[str] = []
+    infos: List[str] = []
+
+    has_any_nonroot = False
+    has_any_uid = False
+    has_db_env_or_envfrom = False
+
+    pod_templates: List[Tuple[str, Dict[str, str], Set[int]]] = []
+    services: List[Tuple[str, Dict[str, str], List[int]]] = []
+    netpols: List[Tuple[str, Dict[str, str], List[int]]] = []
+
+    for doc in yaml.safe_load_all(raw_yaml):
+        if not isinstance(doc, dict):
+            continue
+        kind = doc.get("kind")
+        if not kind:
+            continue
+        mname = str((doc.get("metadata") or {}).get("name") or svc_name)
+        spec = doc.get("spec") or {}
+
+        if kind in WORKLOAD_KINDS:
+            doc_name = f"{kind}/{mname}"
+            for pod_spec in _iter_pod_specs(doc):
+                nonroot, uids = _collect_security_uids(pod_spec)
+                if nonroot:
+                    has_any_nonroot = True
+                if any(u > 0 for u in uids):
+                    has_any_uid = True
+
+                if nonroot and not any(u > 0 for u in uids):
+                    errors.append(f"{doc_name}: sets runAsNonRoot: true without numeric runAsUser > 0")
+
+                containers = [c for c in (pod_spec.get("containers") or []) if isinstance(c, dict)]
+                init_containers = [c for c in (pod_spec.get("initContainers") or []) if isinstance(c, dict)]
+
+                if any(u > 0 for u in uids):
+                    for c in containers + init_containers:
+                        for env_entry in (c.get("env") or []):
+                            if (
+                                isinstance(env_entry, dict)
+                                and env_entry.get("name") == "HOME"
+                                and str(env_entry.get("value", "")).rstrip("/") == "/root"
+                            ):
+                                errors.append(f"{doc_name}: sets HOME=/root under non-root runAsUser {uids}")
+
+                        sc = c.get("securityContext") or {}
+                        caps = sc.get("capabilities") or {}
+                        dropped = [str(x) for x in (caps.get("drop") or [])]
+                        added = [str(x) for x in (caps.get("add") or [])]
+                        if "ALL" in dropped and "NET_BIND_SERVICE" not in added:
+                            for p in (c.get("ports") or []):
+                                if isinstance(p, dict):
+                                    cp = _as_int_port(p.get("containerPort"))
+                                    if cp is not None and cp < 1024:
+                                        errors.append(
+                                            f"{doc_name}: sets runAsUser > 0 with capabilities.drop: [ALL] (no NET_BIND_SERVICE) and containerPort {cp} < 1024"
+                                        )
+
+                if any(u > 0 for u in uids):
+                    for c in containers:
+                        image = str(c.get("image") or "")
+                        if image.startswith("ghcr.io/open-webui/open-webui:"):
+                            env_names = {
+                                e.get("name") for e in (c.get("env") or []) if isinstance(e, dict)
+                            }
+                            if "WEBUI_SECRET_KEY" not in env_names and "WEBUI_SECRET_KEY_FILE" not in env_names:
+                                errors.append(
+                                    f"{doc_name}: open-webui with runAsUser > 0 requires WEBUI_SECRET_KEY or WEBUI_SECRET_KEY_FILE"
+                                )
+
+                for c in containers:
+                    if c.get("envFrom"):
+                        has_db_env_or_envfrom = True
+                    for env_entry in (c.get("env") or []):
+                        if isinstance(env_entry, dict) and env_entry.get("name") == "DATABASE_URL":
+                            has_db_env_or_envfrom = True
+
+        if kind in ("Deployment", "StatefulSet"):
+            tpl = spec.get("template") or {}
+            labels = {str(k): str(v) for k, v in ((tpl.get("metadata") or {}).get("labels") or {}).items()}
+            cports: Set[int] = set()
+            for c in ((tpl.get("spec") or {}).get("containers") or []):
+                if isinstance(c, dict):
+                    for p in (c.get("ports") or []):
+                        if isinstance(p, dict):
+                            cp = _as_int_port(p.get("containerPort"))
+                            if cp is not None:
+                                cports.add(cp)
+            pod_templates.append((f"{kind}/{mname}", labels, cports))
+        elif kind == "Service":
+            sel = {str(k): str(v) for k, v in (spec.get("selector") or {}).items()}
+            tports: List[int] = []
+            for p in (spec.get("ports") or []):
+                if isinstance(p, dict):
+                    tp = _as_int_port(p.get("targetPort"))
+                    if tp is not None:
+                        tports.append(tp)
+            services.append((mname, sel, tports))
+        elif kind == "NetworkPolicy":
+            ml = {str(k): str(v) for k, v in ((spec.get("podSelector") or {}).get("matchLabels") or {}).items()}
+            iports: List[int] = []
+            for rule in (spec.get("ingress") or []):
+                if isinstance(rule, dict):
+                    for p in (rule.get("ports") or []):
+                        if isinstance(p, dict):
+                            pv = _as_int_port(p.get("port"))
+                            if pv is not None:
+                                iports.append(pv)
+            netpols.append((mname, ml, iports))
+
+    for sname, sel, tports in services:
+        if not sel or not tports:
+            continue
+        matched = [p for p in pod_templates if all(p[1].get(k) == v for k, v in sel.items())]
+        for pod_name, _, cports in matched:
+            for tp in tports:
+                if tp not in cports:
+                    errors.append(
+                        f"Service/{sname}: targetPort {tp} is missing from matched {pod_name} containerPorts {sorted(cports)}"
+                    )
+
+    for npname, ml, iports in netpols:
+        if not ml or not iports:
+            continue
+        matched = [p for p in pod_templates if all(p[1].get(k) == v for k, v in ml.items())]
+        for pod_name, _, cports in matched:
+            for ip in iports:
+                if ip not in cports:
+                    errors.append(
+                        f"NetworkPolicy/{npname}: ingress port {ip} is missing from matched {pod_name} containerPorts {sorted(cports)}"
+                    )
+
+    if repo_dir and os.path.isdir(repo_dir):
+        dockerfile = os.path.join(repo_dir, "Dockerfile")
+        if os.path.isfile(dockerfile):
+            with open(dockerfile, "r", encoding="utf-8", errors="replace") as fh:
+                users = re.findall(r"(?mi)^\s*USER\s+(\S+)", fh.read())
+            if users and users[-1].lower() not in ("root", "0"):
+                if not (has_any_nonroot and has_any_uid):
+                    errors.append(
+                        f"{svc_name}: Dockerfile USER is '{users[-1]}' (non-root) but rendered manifest lacks runAsNonRoot: true + numeric runAsUser > 0"
+                    )
+        db_file = os.path.join(repo_dir, "utils", "db", "db-service.ts")
+        if os.path.isfile(db_file):
+            with open(db_file, "r", encoding="utf-8", errors="replace") as fh:
+                if "DATABASE_URL" in fh.read() and not has_db_env_or_envfrom:
+                    if target_tag == "1.0.16":
+                        infos.append(f"{svc_name}: pinned to 1.0.16 (1.0.17+ requires DATABASE_URL or envFrom)")
+                    else:
+                        errors.append(
+                            f"{svc_name}:{target_tag or 'latest'} requires DATABASE_URL in utils/db/db-service.ts, but rendered manifest defines no DATABASE_URL or envFrom"
+                        )
+
+    return errors, warnings, infos
+
+
+def extract_k8s_refs(raw_yaml: str) -> List[Tuple[str, str]]:
+    """Return unique (secret|configmap, name) pairs referenced via secretKeyRef/configMapKeyRef."""
+    refs: List[Tuple[str, str]] = []
+    seen: Set[Tuple[str, str]] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, ref_kind in (("secretKeyRef", "secret"), ("configMapKeyRef", "configmap")):
+                ref_obj = node.get(key)
+                if isinstance(ref_obj, dict) and ref_obj.get("name"):
+                    pair = (ref_kind, str(ref_obj["name"]))
+                    if pair not in seen:
+                        seen.add(pair)
+                        refs.append(pair)
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    for doc in yaml.safe_load_all(raw_yaml):
+        if isinstance(doc, dict):
+            walk(doc)
+    return refs
+
+
+def record_tracked_resources(raw_yaml: str, svc_name: str, default_ns: str, track_file: str) -> None:
+    """Append tracked (svc, kind, namespace, name) rows for cross-chart uniqueness checks."""
+    with open(track_file, "a", encoding="utf-8") as fh:
+        for doc in yaml.safe_load_all(raw_yaml):
+            if not isinstance(doc, dict):
+                continue
+            kind = doc.get("kind")
+            if kind not in TRACKED_RESOURCE_KINDS:
+                continue
+            meta = doc.get("metadata") or {}
+            name = meta.get("name")
+            if not name:
+                continue
+            ns = meta.get("namespace") or default_ns
+            fh.write(f"{svc_name}\t{kind}\t{ns}\t{name}\n")
+
+
+def check_cross_chart_collisions(track_file: str) -> List[str]:
+    """Return collision error strings if two charts declare the same resource in a namespace."""
+    if not os.path.isfile(track_file):
+        return []
+    seen: Dict[Tuple[str, str, str], str] = {}
+    errors: List[str] = []
+    with open(track_file, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            svc, kind, ns, name = line.split("\t", 3)
+            key = (kind, ns, name)
+            if key in seen and seen[key] != svc:
+                errors.append(
+                    f"Cross-chart resource collision in namespace '{ns}': {kind}/{name} declared by both '{seen[key]}' and '{svc}'"
+                )
+            else:
+                seen[key] = svc
+    return errors
+
+
+def find_fast_fail_pod(raw_json: str, start_ts: int) -> Optional[str]:
+    """Return '<pod> (<reason>)' for any new pod hitting a terminal waiting reason."""
+    if not raw_json.strip():
+        return None
+    cutoff = start_ts - 5
+    data = json.loads(raw_json)
+    for pod in data.get("items", []):
+        cts = (pod.get("metadata") or {}).get("creationTimestamp", "")
+        if not cts:
+            continue
+        ts = int(datetime.datetime.fromisoformat(cts.replace("Z", "+00:00")).timestamp())
+        if ts < cutoff:
+            continue
+        status = pod.get("status") or {}
+        for cs in status.get("containerStatuses", []) + status.get("initContainerStatuses", []):
+            reason = ((cs.get("state") or {}).get("waiting") or {}).get("reason", "")
+            if reason in FAST_FAIL_REASONS:
+                return f"{pod['metadata']['name']} ({reason})"
+    return None
+
+
+def find_stale_sts_pods(raw_json: str, cutoff_ts: int) -> List[str]:
+    """Return names of pre-existing StatefulSet pods stuck in CrashLoopBackOff/Error."""
+    if not raw_json.strip():
+        return []
+    stale: List[str] = []
+    data = json.loads(raw_json)
+    for pod in data.get("items", []):
+        meta = pod.get("metadata") or {}
+        owners = [o.get("kind", "") for o in meta.get("ownerReferences", [])]
+        if "StatefulSet" not in owners:
+            continue
+        cts = meta.get("creationTimestamp", "")
+        if not cts:
+            continue
+        ts = int(datetime.datetime.fromisoformat(cts.replace("Z", "+00:00")).timestamp())
+        if ts >= cutoff_ts:
+            continue
+        for cs in (pod.get("status") or {}).get("containerStatuses", []):
+            reason = ((cs.get("state") or {}).get("waiting") or {}).get("reason", "")
+            if reason in STALE_STS_REASONS:
+                stale.append(meta["name"])
+                break
+    return stale
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="antec Kubernetes manifest & rollout gate helpers")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_contracts = sub.add_parser("check-contracts")
+    p_contracts.add_argument("--svc", required=True)
+    p_contracts.add_argument("--repo-dir", default="")
+    p_contracts.add_argument("--target-tag", default="")
+
+    sub.add_parser("extract-refs")
+
+    p_track = sub.add_parser("track-resources")
+    p_track.add_argument("--svc", required=True)
+    p_track.add_argument("--default-ns", required=True)
+    p_track.add_argument("--track-file", required=True)
+
+    p_collide = sub.add_parser("check-collisions")
+    p_collide.add_argument("--track-file", required=True)
+
+    p_fast = sub.add_parser("fast-fail-pods")
+    p_fast.add_argument("--start-ts", type=int, required=True)
+
+    p_stale = sub.add_parser("stale-sts-pods")
+    p_stale.add_argument("--cutoff-ts", type=int, required=True)
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "check-contracts":
+        errors, warnings, infos = check_manifest_contracts(
+            sys.stdin.read(), args.svc, args.repo_dir, args.target_tag
+        )
+        for info in infos:
+            print(f"[INFO]  {info}", file=sys.stderr)
+        for warn in warnings:
+            print(f"[WARN]  {warn}", file=sys.stderr)
+        if errors:
+            for err in errors:
+                print(f"[ERROR] Manifest contract failed: {err}", file=sys.stderr)
+            return 1
+        return 0
+
+    if args.cmd == "extract-refs":
+        for kind, name in extract_k8s_refs(sys.stdin.read()):
+            print(f"{kind}\t{name}")
+        return 0
+
+    if args.cmd == "track-resources":
+        record_tracked_resources(sys.stdin.read(), args.svc, args.default_ns, args.track_file)
+        return 0
+
+    if args.cmd == "check-collisions":
+        errors = check_cross_chart_collisions(args.track_file)
+        if errors:
+            for err in errors:
+                print(f"[ERROR] {err}", file=sys.stderr)
+            return 1
+        return 0
+
+    if args.cmd == "fast-fail-pods":
+        hit = find_fast_fail_pod(sys.stdin.read(), args.start_ts)
+        if hit:
+            print(hit)
+        return 0
+
+    if args.cmd == "stale-sts-pods":
+        for name in find_stale_sts_pods(sys.stdin.read(), args.cutoff_ts):
+            print(name)
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

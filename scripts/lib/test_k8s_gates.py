@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -491,6 +492,46 @@ spec:
             self.assertEqual(len(errors), 2)
             self.assertTrue(any("TLS_SECRET 'missing-tls'" in e for e in errors))
             self.assertTrue(any("PG_CRED 'wrong-user.shopstr-pg.credentials.postgresql.acid.zalan.do'" in e for e in errors))
+
+    def test_kubeconform_rejects_invalid_crd_schema(self):
+        if not shutil.which("kubeconform"):
+            self.skipTest("kubeconform not installed")
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        schema_loc = os.path.join(
+            repo_root,
+            "scripts/lib/schemas/{{ .Group }}/{{ .ResourceKind }}_{{ .ResourceAPIVersion }}.json",
+        )
+        bad_crd = """---
+apiVersion: acid.zalan.do/v1
+kind: postgresql
+metadata:
+  name: shopstr-pg
+spec:
+  teamId: shopstr
+  volume:
+    size: 5Gi
+  numberOfInstances: 1
+  postgresql:
+    version: "16"
+  bogusUnknownField: true
+"""
+        res = subprocess.run(
+            [
+                "kubeconform",
+                "-strict",
+                "-kubernetes-version",
+                "1.33.0",
+                "-schema-location",
+                "default",
+                "-schema-location",
+                schema_loc,
+            ],
+            input=bad_crd,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("bogusUnknownField", res.stdout + res.stderr)
 
     def test_fast_fail_and_stale_sts_pods(self):
         pods_json = json.dumps(

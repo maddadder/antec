@@ -3,6 +3,7 @@
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 
@@ -242,13 +243,30 @@ spec:
 
     def test_extract_k8s_refs(self):
         manifest = """---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: self-declared-secret
+---
 apiVersion: apps/v1
 kind: Deployment
 spec:
   template:
     spec:
+      volumes:
+      - name: cfg
+        configMap:
+          name: ext-cm
+      - name: sec
+        secret:
+          secretName: vol-secret
       containers:
       - name: app
+        envFrom:
+        - secretRef:
+            name: envfrom-secret
+        - configMapRef:
+            name: envfrom-cm
         env:
         - name: A
           valueFrom:
@@ -263,13 +281,150 @@ spec:
         - name: C
           valueFrom:
             secretKeyRef:
-              name: my-secret
+              name: self-declared-secret
               key: c
 """
         self.assertEqual(
             k8s_gates.extract_k8s_refs(manifest),
-            [("secret", "my-secret"), ("configmap", "my-cm")],
+            [
+                ("configmap", "ext-cm"),
+                ("secret", "vol-secret"),
+                ("secret", "envfrom-secret"),
+                ("configmap", "envfrom-cm"),
+                ("secret", "my-secret"),
+                ("configmap", "my-cm"),
+            ],
         )
+
+    def test_rejects_named_targetport_and_ingress_drift(self):
+        bad_named = """---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+spec:
+  template:
+    metadata:
+      labels:
+        app: app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+      - name: app
+        ports:
+        - name: http
+          containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: app
+spec:
+  selector:
+    app: app
+  ports:
+  - name: http
+    port: 80
+    targetPort: grpc
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: app
+spec:
+  rules:
+  - host: example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: app
+            port:
+              number: 8080
+"""
+        errors, _, _ = k8s_gates.check_manifest_contracts(bad_named, "app")
+        self.assertTrue(any("named targetPort 'grpc'" in e for e in errors))
+        self.assertTrue(any("Ingress/app: backend service 'app' port 8080" in e for e in errors))
+
+    def test_rejects_dangling_ingress_service_and_missing_chart_configmap(self):
+        bad_refs = """---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-schema
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+spec:
+  template:
+    spec:
+      volumes:
+      - name: schema
+        configMap:
+          name: wrong-schema
+      containers:
+      - name: app
+        image: nginx:1.27
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: app
+spec:
+  rules:
+  - host: example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: missing-svc
+            port:
+              number: 80
+"""
+        errors, _, _ = k8s_gates.check_manifest_contracts(bad_refs, "app")
+        self.assertTrue(any("references ConfigMap 'wrong-schema'" in e for e in errors))
+        self.assertTrue(any("backend service 'missing-svc' not found" in e for e in errors))
+
+    def test_real_helm_charts_pass_contracts(self):
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        charts = [
+            ("tnt86-nostr-rs-relay", []),
+            ("paintedravendesign-nostr-rs-relay", []),
+            ("shopstr-postgres", []),
+            ("tnt86-shopstr", []),
+            ("paintedravendesign-shopstr", []),
+            ("whisper-live", []),
+            ("open-webui", ["-f", os.path.join(repo_root, "charts/open-webui/values-override.yaml")]),
+            ("mollysocket", []),
+            ("ddns-route53", ["--set", "route53.hostedZoneId=ZDRYRUNPLACEHOLDER"]),
+            (
+                "leenet-ingress",
+                [
+                    "--set", "acme.email=dryrun@example.com",
+                    "--set", "route53.accessKeyID=AKIA_DRYRUN_PLACEHOLDER",
+                    "--set", "gcloud.project=dryrun-project",
+                ],
+            ),
+            ("hls-origin", ["--set", "ingest.existingSecretName=hls-origin-ingest-auth"]),
+        ]
+        for name, extra in charts:
+            chart_dir = os.path.join(repo_root, "charts", name)
+            res = subprocess.run(
+                ["helm", "template", name, chart_dir, "-n", "default"] + extra,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            errors, _, _ = k8s_gates.check_manifest_contracts(res.stdout, name)
+            self.assertEqual(errors, [], f"Chart {name} failed contracts: {errors}")
 
     def test_cross_chart_resource_collisions(self):
         with tempfile.NamedTemporaryFile("w+", encoding="utf-8") as tf:

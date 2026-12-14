@@ -45,9 +45,11 @@ done
 rm -rf "$STATE_ROOT/cron" "$STATE_ROOT/sessions" "$STATE_ROOT/logs" \
   "$STATE_ROOT/pairing" "$STATE_ROOT/hooks" "$STATE_ROOT/image_cache" \
   "$STATE_ROOT/audio_cache" "$STATE_ROOT/memories" "$STATE_ROOT/skills" \
-  "$STATE_ROOT/telemetry" "$STATE_ROOT/.env" "$STATE_ROOT/config.yaml"
+  "$STATE_ROOT/telemetry" "$STATE_ROOT/.env" "$STATE_ROOT/config.yaml" \
+  "$PREFIX/tests" "$PREFIX/website" "$PREFIX/contributors" "$PREFIX/evals"
 [[ -d "$STATE_ROOT/installs" ]] && chmod -R a+rX "$STATE_ROOT/installs"
 [[ -d "$STATE_ROOT/tools" ]] && chmod -R a+rX "$STATE_ROOT/tools"
+[[ -d "$PREFIX/ui-tui/dist" ]] && chmod -R a+rX "$PREFIX/ui-tui/dist"
 
 mkdir -p "$BIN_DIR"
 COMMITTED_VENV=""

@@ -16,6 +16,7 @@ data:
     http {
         server_tokens off;
         log_format hls_err '$remote_addr "$request" $status $body_bytes_sent $request_time';
+        map_hash_bucket_size 256;
         map $status $loggable {
             ~^[45] 1;
             default 0;
@@ -35,9 +36,9 @@ data:
         tcp_nopush on;
         tcp_nodelay on;
         keepalive_timeout 310s;
+        keepalive_requests 100000;
         client_max_body_size {{ .Values.ingest.maxBodySize }};
 
-        map_hash_bucket_size 256;
         map $http_authorization $ingest_authorized {
             default 0;
             "Bearer __INGEST_TOKEN__" 1;
@@ -86,7 +87,7 @@ data:
                 add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
                 add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type" always;
                 add_header Access-Control-Expose-Headers "Content-Length, Content-Range" always;
-                add_header Cache-Control "no-cache, no-store, must-revalidate" always;
+                add_header Cache-Control "public, max-age=1, s-maxage=1" always;
             }
 
             # Public HLS MPEG-TS segments (immutable short cache + CORS)
@@ -110,7 +111,7 @@ data:
                 add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
                 add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type" always;
                 add_header Access-Control-Expose-Headers "Content-Length, Content-Range" always;
-                add_header Cache-Control "public, max-age=60";
+                add_header Cache-Control "public, max-age=60, immutable" always;
             }
 
             # Authenticated bandwidth probe endpoint for BandwidthProbe

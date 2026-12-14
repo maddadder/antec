@@ -15,8 +15,13 @@ data:
 
     http {
         server_tokens off;
-        access_log off;
-        error_log /dev/stderr crit;
+        log_format hls_err '$remote_addr "$request" $status $body_bytes_sent $request_time';
+        map $status $loggable {
+            ~^[45] 1;
+            default 0;
+        }
+        access_log /dev/stderr hls_err if=$loggable;
+        error_log /dev/stderr warn;
         include /etc/nginx/mime.types;
         default_type application/octet-stream;
 
@@ -29,7 +34,7 @@ data:
         sendfile on;
         tcp_nopush on;
         tcp_nodelay on;
-        keepalive_timeout 65;
+        keepalive_timeout 310s;
         client_max_body_size {{ .Values.ingest.maxBodySize }};
 
         map_hash_bucket_size 256;
@@ -105,7 +110,7 @@ data:
                 add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
                 add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type" always;
                 add_header Access-Control-Expose-Headers "Content-Length, Content-Range" always;
-                add_header Cache-Control "public, max-age=60" always;
+                add_header Cache-Control "public, max-age=60";
             }
 
             # Authenticated bandwidth probe endpoint for BandwidthProbe

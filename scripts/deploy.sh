@@ -170,6 +170,10 @@ run_all_services() {
       fi
     done
   fi
+  if ! python3 "${SCRIPT_DIR}/lib/k8s_gates.py" check-edges --track-file "${track_file}"; then
+    rm -f "${track_file}"
+    die "Aborting: dangling cross-chart producer/consumer edge detected"
+  fi
   rm -f "${track_file}"
 }
 

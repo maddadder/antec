@@ -108,7 +108,7 @@ resource "azurerm_lb_rule" "homelabrg-http" {
   protocol                       = "Tcp"
   frontend_port                  = 80
   backend_port                   = 80
-  idle_timeout_in_minutes        = 4
+  idle_timeout_in_minutes        = 15
   disable_outbound_snat          = true
 }
 
@@ -121,7 +121,7 @@ resource "azurerm_lb_rule" "homelabrg-https" {
   protocol                       = "Tcp"
   frontend_port                  = 443
   backend_port                   = 443
-  idle_timeout_in_minutes        = 4
+  idle_timeout_in_minutes        = 15
   disable_outbound_snat          = true
 }
 

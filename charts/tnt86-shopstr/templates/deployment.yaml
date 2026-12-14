@@ -96,7 +96,7 @@ spec:
       volumes:
         - name: shopstr-schema
           configMap:
-            name: shopstr-schema
+            name: {{ include "tnt86-shopstr.fullname" . }}-schema
         - name: tnt86-shopstr-data
           persistentVolumeClaim:
             claimName: tnt86-shopstr-data-pvc

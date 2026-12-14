@@ -6,10 +6,7 @@ metadata:
     {{- include "mollysocket.labels" . | nindent 4 }}
 spec:
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 0
-      maxUnavailable: 1
+    type: Recreate
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
   {{- end }}

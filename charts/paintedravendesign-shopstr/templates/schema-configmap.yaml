@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shopstr-schema
+data:
+  init.sql: |
+    CREATE TABLE IF NOT EXISTS profile_events (
+        id TEXT PRIMARY KEY,
+        pubkey TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        kind INTEGER NOT NULL,
+        tags JSONB NOT NULL,
+        content TEXT NOT NULL,
+        sig TEXT NOT NULL,
+        cached_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT profile_events_kind_check CHECK (kind IN (0, 30019))
+    );
+    CREATE INDEX IF NOT EXISTS idx_profile_events_pubkey ON profile_events(pubkey);
+
+    CREATE TABLE IF NOT EXISTS shop_slugs (
+        pubkey TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_shop_slugs_slug ON shop_slugs(slug);
+
+    CREATE TABLE IF NOT EXISTS custom_domains (
+        pubkey TEXT PRIMARY KEY,
+        domain TEXT NOT NULL UNIQUE,
+        shop_slug TEXT NOT NULL,
+        verified BOOLEAN DEFAULT FALSE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_custom_domains_domain ON custom_domains(domain);

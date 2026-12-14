@@ -26,7 +26,7 @@ Step 2 — Capture read-only baseline & preview dry-run diffs
   ./scripts/deploy.sh plan all
 
   - `diagnose` writes a read-only snapshot into `logs/deploy-<ts>.log` (context, `helm list -A --all`, `pods/pvc/ingress/certificate/order/challenge`, non-Running pod describe/logs in `default`, `Warning` events, `kubectl describe nodes`, `container-registry`, `whisper-live`, redacted `helm get values -a`, and `llm.example.invalid` TLS/ingress probes).
-  - `plan all` (or `plan <service>`) is strictly read-only (`docs --check`, `helm lint`, `helm template`, stale `192.168.8.103` check, manifest contract checks, and `kubectl diff`; rejects `--apply`).
+  - `plan all` (or `plan <service>`) is strictly read-only (`docs --check`, `helm lint`, `helm template`, `kubeconform`, stale `192.168.8.103` check, manifest contract checks, and `kubectl diff`; rejects `--apply`).
 
 Step 3 — Open registry tunnel & build/push custom images (skip to Step 4 with --skip-build if already pushed)
   In a separate terminal, open the encrypted loopback tunnel (zero `insecure-registries` needed):
@@ -70,7 +70,7 @@ PART 2: REFERENCE APPENDIX
 ================================================================================
 
 Host-vs-Sandbox Split (`antec-sandbox`):
-- `~/git/antec/.devcontainer/` runs `antec-sandbox` with `helm`, `kubectl`, `shellcheck`, `node`, `python3`, and `git`, with `/var/run/docker.sock` intentionally unmounted and `/home/antec/.kube/` kept empty.
+- `~/git/antec/.devcontainer/` runs `antec-sandbox` with `helm`, `kubectl`, `kubeconform`, `shellcheck`, `node`, `python3` (`python3-yaml`), and `git`, with `/var/run/docker.sock` intentionally unmounted and `/home/antec/.kube/` kept empty.
 - Run `helm` / `kubectl` / `shellcheck` / `plan` checks inside `antec-sandbox` (zero production keys).
 - Run `docker build`, `docker push` (to `localhost:32000` via tunnel), `diagnose`, and `--apply` on the host with ephemeral credentials.
 

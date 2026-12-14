@@ -600,9 +600,11 @@ deploy_helm_service() {
   check_manifest_contracts "${rendered}" "${REPO_DIR_OVERRIDE:-${DEFAULT_REPO_DIR}}" "${target_tag}"
 
   if [[ "${APPLY}" == "0" ]] && command -v kubeconform >/dev/null 2>&1; then
-    local kube_ver="${ANTEC_KUBE_VERSION:-1.31.0}"
+    local kube_ver="${ANTEC_KUBE_VERSION:-1.33.0}"
     log_info "Running kubeconform schema check for ${RELEASE_NAME} (k8s ${kube_ver})..."
-    printf '%s\n' "${rendered}" | kubeconform -strict -ignore-missing-schemas -kubernetes-version "${kube_ver}"
+    printf '%s\n' "${rendered}" | kubeconform -strict -kubernetes-version "${kube_ver}" \
+      -schema-location default \
+      -schema-location "${ANTEC_ROOT}/scripts/lib/schemas/{{ .Group }}/{{ .ResourceKind }}_{{ .ResourceAPIVersion }}.json"
   fi
 
   if [[ -n "${ANTEC_RESOURCE_TRACK_FILE:-}" ]] && command -v python3 >/dev/null 2>&1; then

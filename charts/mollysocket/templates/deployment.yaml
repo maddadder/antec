@@ -40,7 +40,10 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["mollysocket", "server"]
+          workingDir: /root
           env:
+          - name: MOLLY_DB
+            value: /root/mollysocket.db
           - name: MOLLY_VAPID_PRIVKEY
             valueFrom:
               secretKeyRef:

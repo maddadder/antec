@@ -50,7 +50,7 @@ spec:
                   name: {{ .Values.database.secretName }}
                   key: password
             - name: DATABASE_URL
-              value: "postgresql://$(PGUSER):$(PGPASSWORD)@{{ .Values.database.host }}:{{ .Values.database.port }}/{{ .Values.database.name }}"
+              value: "postgresql://$(PGUSER):$(PGPASSWORD)@{{ .Values.database.host }}:{{ .Values.database.port }}/{{ .Values.database.name }}?sslmode=require"
           volumeMounts:
             - name: shopstr-schema
               mountPath: /schema
@@ -74,7 +74,7 @@ spec:
                   name: {{ .Values.database.secretName }}
                   key: password
             - name: DATABASE_URL
-              value: "postgresql://$(PGUSER):$(PGPASSWORD)@{{ .Values.database.host }}:{{ .Values.database.port }}/{{ .Values.database.name }}"
+              value: "postgresql://$(PGUSER):$(PGPASSWORD)@{{ .Values.database.host }}:{{ .Values.database.port }}/{{ .Values.database.name }}?sslmode=no-verify"
           {{- end }}
           volumeMounts:
           - name: tnt86-shopstr-data

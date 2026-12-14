@@ -762,8 +762,56 @@ deploy_helm_service() {
   upgrade_args+=("${helm_args[@]}")
 
   log_info "Deploying ${RELEASE_NAME} (ns=${NAMESPACE}, rollout timeout=${TIMEOUT})..."
-  if ! helm "${upgrade_args[@]}" || ! wait_for_release_ready "${RELEASE_NAME}" "${NAMESPACE}" "${TIMEOUT}"; then
-    log_err "Helm upgrade or rollout failed for ${RELEASE_NAME}"
+  local upgrade_start_ts
+  upgrade_start_ts="$(date +%s)"
+  if ! helm "${upgrade_args[@]}"; then
+    log_err "Helm upgrade failed for ${RELEASE_NAME}"
+    log_post_deploy_snapshot
+    if [[ -n "${prev_rev}" ]]; then
+      if [[ "${ANTEC_AUTO_ROLLBACK:-0}" == "1" ]]; then
+        log_warn "Auto-rolling back ${RELEASE_NAME} to revision ${prev_rev} (timeout=${ROLLBACK_TIMEOUT})"
+        helm rollback "${RELEASE_NAME}" "${prev_rev}" -n "${NAMESPACE}" --wait --timeout "${ROLLBACK_TIMEOUT}" || true
+      else
+        log_warn "To roll back manually: $0 --rollback ${prev_rev}"
+      fi
+    fi
+    return 1
+  fi
+
+  # If a StatefulSet pod was already in CrashLoopBackOff/Error before this upgrade, delete the stale pod so StatefulSet immediately recreates it with the new template.
+  local stale_sts_pods stale_pod pods_raw_json
+  pods_raw_json="$(kubectl get pods -n "${NAMESPACE}" -l "app.kubernetes.io/instance=${RELEASE_NAME}" -o json 2>/dev/null || true)"
+  stale_sts_pods="$(ANTEC_PODS_JSON="${pods_raw_json}" python3 - "${upgrade_start_ts}" <<'PY' 2>/dev/null || true
+import datetime, json, os, sys
+cutoff = int(sys.argv[1])
+raw = os.environ.get("ANTEC_PODS_JSON", "")
+if not raw:
+    sys.exit(0)
+for pod in json.loads(raw).get("items", []):
+    owners = [o.get("kind", "") for o in pod.get("metadata", {}).get("ownerReferences", [])]
+    if "StatefulSet" not in owners:
+        continue
+    cts = pod.get("metadata", {}).get("creationTimestamp", "")
+    if not cts:
+        continue
+    ts = int(datetime.datetime.fromisoformat(cts.replace("Z", "+00:00")).timestamp())
+    if ts >= cutoff:
+        continue
+    for cs in pod.get("status", {}).get("containerStatuses", []):
+        reason = cs.get("state", {}).get("waiting", {}).get("reason", "")
+        if reason in ("CrashLoopBackOff", "Error", "CreateContainerConfigError"):
+            print(pod["metadata"]["name"])
+            break
+PY
+)"
+  while IFS= read -r stale_pod; do
+    [[ -n "${stale_pod}" ]] || continue
+    log_info "Deleting stale crashing StatefulSet pod ${stale_pod} so ${RELEASE_NAME} recreates it with updated template"
+    kubectl delete pod "${stale_pod}" -n "${NAMESPACE}" --ignore-not-found >/dev/null 2>&1 || true
+  done <<< "${stale_sts_pods}"
+
+  if ! wait_for_release_ready "${RELEASE_NAME}" "${NAMESPACE}" "${TIMEOUT}"; then
+    log_err "Rollout failed for ${RELEASE_NAME}"
     log_post_deploy_snapshot
     if [[ -n "${prev_rev}" ]]; then
       if [[ "${ANTEC_AUTO_ROLLBACK:-0}" == "1" ]]; then

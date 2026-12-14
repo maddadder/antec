@@ -305,10 +305,10 @@ run_self_test() {
   tmp_repo="$(mktemp -d)"
   mkdir -p "${tmp_repo}/utils/db"
   printf '%s\n' 'const url = process.env.DATABASE_URL;' > "${tmp_repo}/utils/db/db-service.ts"
-  local bad_db=$'---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: tnt86-shopstr\nspec:\n  template:\n    spec:\n      securityContext:\n        runAsUser: 1001\n        runAsNonRoot: true\n      containers:\n      - name: shopstr\n        image: localhost:32000/tnt86-shopstr:1.0.17'
+  local  bad_db=$'---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: tnt86-shopstr\nspec:\n  template:\n    spec:\n      securityContext:\n        runAsUser: 1001\n        runAsNonRoot: true\n      initContainers:\n      - name: init-db\n        env:\n        - name: DATABASE_URL\n          value: postgres://x\n      containers:\n      - name: shopstr\n        image: localhost:32000/tnt86-shopstr:1.0.17'
   if (SVC_NAME="tnt86-shopstr" check_manifest_contracts "${bad_db}" "${tmp_repo}" "1.0.17" 2>/dev/null); then
     rm -rf "${tmp_repo}"
-    die "self-test failed: check_manifest_contracts accepted shopstr:1.0.17 without DATABASE_URL"
+    die "self-test failed: check_manifest_contracts accepted shopstr:1.0.17 without DATABASE_URL on main containers"
   fi
   rm -rf "${tmp_repo}"
 

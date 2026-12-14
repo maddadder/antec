@@ -13,7 +13,6 @@ VERIFY_FN="verify_mollysocket"
 parse_deploy_args "$@"
 if [[ "${ACTION}" == "deploy" && "${APPLY}" == "1" ]]; then
   init_ephemeral_auth
-  kubectl patch deploy "${RELEASE_NAME}" -n "${NAMESPACE}" --type=json \
-    -p='[{"op":"remove","path":"/spec/strategy/rollingUpdate"}]' 2>/dev/null || true
+  kubectl delete pod -l "app.kubernetes.io/name=mollysocket,app.kubernetes.io/instance=${RELEASE_NAME}" -n "${NAMESPACE}" --wait=true --ignore-not-found >/dev/null 2>&1 || true
 fi
 deploy_helm_service

@@ -256,20 +256,27 @@ verify_https_endpoint() {
   local path="${2:-/}"
   local expected_re="${3:-^(200|204|301|302|307|308)$}"
   local content_type_re="${4:-}"
-  local tls_rc probe code ctype
+  local max_attempts="${ANTEC_VERIFY_RETRIES:-4}"
+  local attempt=1 tls_rc probe code ctype
   tls_rc="$(timeout 8 openssl s_client -connect "${host}:443" -servername "${host}" </dev/null 2>/dev/null | grep -E 'Verify return code:' | head -n1 | xargs || echo "TLS_ERR")"
-  probe="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}\t%{content_type}' "https://${host}${path}" 2>/dev/null || true)"
-  code="${probe%%$'\t'*}"
-  ctype="${probe#*$'\t'}"
-  code="${code:-000}"
-  [[ "${probe}" == *$'\t'* ]] || ctype=""
-  if [[ "${tls_rc}" == *"0 (ok)"* ]] && [[ "${code}" =~ ${expected_re} ]] && { [[ -z "${content_type_re}" ]] || [[ "${ctype}" =~ ${content_type_re} ]]; }; then
-    printf '[PASS] https://%s%s (HTTP %s, %s)\n' "${host}" "${path}" "${code}" "${tls_rc}"
-    return 0
-  else
+  while true; do
+    probe="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}\t%{content_type}' "https://${host}${path}" 2>/dev/null || true)"
+    code="${probe%%$'\t'*}"
+    ctype="${probe#*$'\t'}"
+    code="${code:-000}"
+    [[ "${probe}" == *$'\t'* ]] || ctype=""
+    if [[ "${tls_rc}" == *"0 (ok)"* ]] && [[ "${code}" =~ ${expected_re} ]] && { [[ -z "${content_type_re}" ]] || [[ "${ctype}" =~ ${content_type_re} ]]; }; then
+      printf '[PASS] https://%s%s (HTTP %s, %s)\n' "${host}" "${path}" "${code}" "${tls_rc}"
+      return 0
+    fi
+    if (( attempt < max_attempts )) && [[ "${code}" =~ ^(000|502|503|504)$ ]]; then
+      attempt=$((attempt + 1))
+      sleep 4
+      continue
+    fi
     printf '[FAIL] https://%s%s (HTTP %s, content-type=%s, %s)\n' "${host}" "${path}" "${code}" "${ctype:-none}" "${tls_rc}" >&2
     return 1
-  fi
+  done
 }
 
 verify_nip11() {
@@ -377,7 +384,11 @@ for doc in re.split(r"(?m)^---\s*$", raw):
                         f"{doc_name}: sets runAsUser > 0 with capabilities.drop: [ALL] (no NET_BIND_SERVICE) and containerPort {port} < 1024"
                     )
 
-    if re.search(r"\bDATABASE_URL\b|\benvFrom:", doc):
+    containers_section = doc
+    cm = re.search(r"(?m)^([ \t]*)containers:\s*$", doc)
+    if cm:
+        containers_section = doc[cm.start():]
+    if re.search(r"\bDATABASE_URL\b|\benvFrom:", containers_section):
         has_db_env_or_envfrom = True
 
 if repo_dir and os.path.isdir(repo_dir):
@@ -444,6 +455,16 @@ log_post_deploy_snapshot() {
   kubectl get pods,certificates,ingress -n "${NAMESPACE}" -o wide 2>&1 || true
   log_info "--- Recent warning events (ns=${NAMESPACE}) ---"
   kubectl get events -n "${NAMESPACE}" --field-selector type=Warning --sort-by='.lastTimestamp' 2>&1 | tail -n 20 || true
+  if [[ -n "${RELEASE_NAME:-}" ]]; then
+    local rel_pods rp
+    rel_pods="$(kubectl get pods -n "${NAMESPACE}" -l "app.kubernetes.io/instance=${RELEASE_NAME}" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)"
+    while IFS= read -r rp; do
+      [[ -n "${rp}" ]] || continue
+      log_info "--- Pre-rollback pod logs: ${rp} ---"
+      kubectl logs "${rp}" -n "${NAMESPACE}" --all-containers --previous --tail=40 2>&1 | redact_log_stream || true
+      kubectl logs "${rp}" -n "${NAMESPACE}" --all-containers --tail=40 2>&1 | redact_log_stream || true
+    done <<< "${rel_pods}"
+  fi
 }
 
 wait_for_release_ready() {

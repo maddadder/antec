@@ -459,6 +459,39 @@ spec:
             )
             self.assertEqual(k8s_gates.check_cross_chart_collisions(tf.name), [])
 
+    def test_cross_chart_producer_consumer_edges(self):
+        with tempfile.NamedTemporaryFile("w+", encoding="utf-8") as tf:
+            k8s_gates.record_tracked_resources(
+                "---\napiVersion: cert-manager.io/v1\nkind: Certificate\nmetadata:\n  name: cert\nspec:\n  secretName: valid-tls\n",
+                "leenet-ingress",
+                "default",
+                tf.name,
+            )
+            k8s_gates.record_tracked_resources(
+                "---\napiVersion: acid.zalan.do/v1\nkind: postgresql\nmetadata:\n  name: shopstr-pg\nspec:\n  users:\n    tnt86_shopstr: []\n",
+                "shopstr-postgres",
+                "default",
+                tf.name,
+            )
+            k8s_gates.record_tracked_resources(
+                "---\napiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: app\nspec:\n  tls:\n  - secretName: valid-tls\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  template:\n    spec:\n      containers:\n      - name: app\n        env:\n        - name: DB_USER\n          valueFrom:\n            secretKeyRef:\n              name: tnt86-shopstr.shopstr-pg.credentials.postgresql.acid.zalan.do\n              key: username\n",
+                "tnt86-shopstr",
+                "default",
+                tf.name,
+            )
+            self.assertEqual(k8s_gates.check_cross_chart_edges(tf.name), [])
+
+            k8s_gates.record_tracked_resources(
+                "---\napiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: bad-app\nspec:\n  tls:\n  - secretName: missing-tls\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: bad-app\nspec:\n  template:\n    spec:\n      containers:\n      - name: app\n        env:\n        - name: DB_USER\n          valueFrom:\n            secretKeyRef:\n              name: wrong-user.shopstr-pg.credentials.postgresql.acid.zalan.do\n              key: username\n",
+                "bad-chart",
+                "default",
+                tf.name,
+            )
+            errors = k8s_gates.check_cross_chart_edges(tf.name)
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(any("TLS_SECRET 'missing-tls'" in e for e in errors))
+            self.assertTrue(any("PG_CRED 'wrong-user.shopstr-pg.credentials.postgresql.acid.zalan.do'" in e for e in errors))
+
     def test_fast_fail_and_stale_sts_pods(self):
         pods_json = json.dumps(
             {

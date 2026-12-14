@@ -34,6 +34,12 @@ RUN KUBECTL_VER="$(curl -fsSL https://dl.k8s.io/release/stable.txt)" \
 # helm v3/v4 via official installer
 RUN curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
 
+# kubeconform (Kubernetes manifest schema validation)
+ARG KUBECONFORM_VER=v0.6.7
+RUN curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VER}/kubeconform-linux-amd64.tar.gz" \
+  | tar -xz -C /usr/local/bin kubeconform \
+  && chmod 0755 /usr/local/bin/kubeconform
+
 # Pinned Hermes Agent (isolated; no marmot/wn-agent/open-brain)
 COPY install-hermes.sh /tmp/install-hermes.sh
 RUN chmod 0755 /tmp/install-hermes.sh \

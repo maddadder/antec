@@ -307,7 +307,7 @@ verify_ws_upgrade() {
   local attempt=1 tls_rc code
   tls_rc="$(timeout 8 openssl s_client -connect "${host}:443" -servername "${host}" </dev/null 2>/dev/null | grep -E 'Verify return code:' | head -n1 | xargs || echo "TLS_ERR")"
   while true; do
-    code="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "https://${host}/" 2>/dev/null || true)"
+    code="$(curl -sS --http1.1 --max-time 8 -o /dev/null -w '%{http_code}' "https://${host}/" 2>/dev/null || true)"
     code="${code:-000}"
     if [[ "${tls_rc}" == *"0 (ok)"* ]] && [[ "${code}" =~ ^(101|200|400|426)$ ]]; then
       printf '[PASS] wss://%s/ endpoint reachable (HTTP %s, %s)\n' "${host}" "${code}" "${tls_rc}"
@@ -338,193 +338,17 @@ check_manifest_contracts() {
   local repo_dir="${2:-}"
   local target_tag="${3:-}"
   command -v python3 >/dev/null 2>&1 || return 0
-
-  ANTEC_RENDERED_MANIFEST="${rendered}" python3 - "${SVC_NAME}" "${repo_dir}" "${target_tag}" <<'PY'
-import os
-import re
-import sys
-
-svc_name = sys.argv[1]
-repo_dir = sys.argv[2]
-target_tag = sys.argv[3]
-raw = os.environ.get("ANTEC_RENDERED_MANIFEST", "")
-
-workload_kinds = {"Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod"}
-errors = []
-warnings = []
-
-has_any_nonroot = False
-has_any_uid = False
-has_db_env_or_envfrom = False
-
-for doc in re.split(r"(?m)^---\s*$", raw):
-    kind_m = re.search(r"(?m)^kind:\s*(\S+)", doc)
-    if not kind_m or kind_m.group(1) not in workload_kinds:
-        continue
-    name_m = re.search(r"(?m)^  name:\s*(\S+)", doc)
-    doc_name = f"{kind_m.group(1)}/{name_m.group(1) if name_m else svc_name}"
-
-    nonroot = bool(re.search(r"(?m)^\s*runAsNonRoot:\s*true\b", doc))
-    uids = [int(m.group(1)) for m in re.finditer(r"(?m)^\s*runAsUser:\s*(\d+)\b", doc)]
-    if nonroot:
-        has_any_nonroot = True
-    if any(u > 0 for u in uids):
-        has_any_uid = True
-
-    if nonroot and not any(u > 0 for u in uids):
-        errors.append(f"{doc_name}: sets runAsNonRoot: true without numeric runAsUser > 0")
-
-    if any(u > 0 for u in uids):
-        if re.search(r"(?ms)-\s*name:\s*HOME\s*\n\s*value:\s*[\"']?/root(?:/|[\"']?\s*$)", doc):
-            errors.append(f"{doc_name}: sets HOME=/root under non-root runAsUser {uids}")
-
-    if re.search(r"image:\s*[\"']?ghcr\.io/open-webui/open-webui:", doc) and any(u > 0 for u in uids):
-        if not re.search(r"\bWEBUI_SECRET_KEY(?:_FILE)?\b", doc):
-            errors.append(f"{doc_name}: open-webui with runAsUser > 0 requires WEBUI_SECRET_KEY or WEBUI_SECRET_KEY_FILE")
-
-    if any(u > 0 for u in uids) and re.search(r"(?ms)drop:\s*\n\s*-\s*ALL\b", doc):
-        if not re.search(r"(?ms)add:\s*\n(?:\s*-\s*[^\n]+\n)*?\s*-\s*NET_BIND_SERVICE\b", doc):
-            for pm in re.finditer(r"(?m)^\s*-?\s*containerPort:\s*(\d+)\b", doc):
-                port = int(pm.group(1))
-                if port < 1024:
-                    errors.append(
-                        f"{doc_name}: sets runAsUser > 0 with capabilities.drop: [ALL] (no NET_BIND_SERVICE) and containerPort {port} < 1024"
-                    )
-
-    containers_section = doc
-    cm = re.search(r"(?m)^([ \t]*)containers:\s*$", doc)
-    if cm:
-        containers_section = doc[cm.start():]
-    if re.search(r"\bDATABASE_URL\b|\benvFrom:", containers_section):
-        has_db_env_or_envfrom = True
-
-try:
-    import yaml
-except ImportError as exc:
-    print(f"[ERROR] PyYAML (python3-yaml) is required for manifest contract checks: {exc}", file=sys.stderr)
-    sys.exit(1)
-
-pod_templates = []
-services = []
-netpols = []
-for doc in yaml.safe_load_all(raw):
-    if not isinstance(doc, dict):
-        continue
-    kind = doc.get("kind")
-    if not kind:
-        continue
-    mname = str((doc.get("metadata") or {}).get("name") or svc_name)
-    spec = doc.get("spec") or {}
-    if kind in ("Deployment", "StatefulSet"):
-        tpl = spec.get("template") or {}
-        labels = {str(k): str(v) for k, v in ((tpl.get("metadata") or {}).get("labels") or {}).items()}
-        cports = set()
-        for c in ((tpl.get("spec") or {}).get("containers") or []):
-            if isinstance(c, dict):
-                for p in (c.get("ports") or []):
-                    if isinstance(p, dict):
-                        cp = p.get("containerPort")
-                        if isinstance(cp, int):
-                            cports.add(cp)
-                        elif isinstance(cp, str) and cp.isdigit():
-                            cports.add(int(cp))
-        pod_templates.append((f"{kind}/{mname}", labels, cports))
-    elif kind == "Service":
-        sel = {str(k): str(v) for k, v in (spec.get("selector") or {}).items()}
-        tports = []
-        for p in (spec.get("ports") or []):
-            if isinstance(p, dict):
-                tp = p.get("targetPort")
-                if isinstance(tp, int):
-                    tports.append(tp)
-                elif isinstance(tp, str) and tp.isdigit():
-                    tports.append(int(tp))
-        services.append((mname, sel, tports))
-    elif kind == "NetworkPolicy":
-        ml = {str(k): str(v) for k, v in ((spec.get("podSelector") or {}).get("matchLabels") or {}).items()}
-        iports = []
-        for rule in (spec.get("ingress") or []):
-            if isinstance(rule, dict):
-                for p in (rule.get("ports") or []):
-                    if isinstance(p, dict):
-                        pv = p.get("port")
-                        if isinstance(pv, int):
-                            iports.append(pv)
-                        elif isinstance(pv, str) and pv.isdigit():
-                            iports.append(int(pv))
-        netpols.append((mname, ml, iports))
-
-for sname, sel, tports in services:
-    if not sel or not tports:
-        continue
-    matched = [p for p in pod_templates if all(p[1].get(k) == v for k, v in sel.items())]
-    for pod_name, _, cports in matched:
-        for tp in tports:
-            if tp not in cports:
-                errors.append(
-                    f"Service/{sname}: targetPort {tp} is missing from matched {pod_name} containerPorts {sorted(cports)}"
-                )
-
-for npname, ml, iports in netpols:
-    if not ml or not iports:
-        continue
-    matched = [p for p in pod_templates if all(p[1].get(k) == v for k, v in ml.items())]
-    for pod_name, _, cports in matched:
-        for ip in iports:
-            if ip not in cports:
-                errors.append(
-                    f"NetworkPolicy/{npname}: ingress port {ip} is missing from matched {pod_name} containerPorts {sorted(cports)}"
-                )
-
-if repo_dir and os.path.isdir(repo_dir):
-    dockerfile = os.path.join(repo_dir, "Dockerfile")
-    if os.path.isfile(dockerfile):
-        with open(dockerfile, "r", encoding="utf-8", errors="replace") as fh:
-            users = re.findall(r"(?mi)^\s*USER\s+(\S+)", fh.read())
-        if users and users[-1].lower() not in ("root", "0"):
-            if not (has_any_nonroot and has_any_uid):
-                errors.append(
-                    f"{svc_name}: Dockerfile USER is '{users[-1]}' (non-root) but rendered manifest lacks runAsNonRoot: true + numeric runAsUser > 0"
-                )
-    db_file = os.path.join(repo_dir, "utils", "db", "db-service.ts")
-    if os.path.isfile(db_file):
-        with open(db_file, "r", encoding="utf-8", errors="replace") as fh:
-            if "DATABASE_URL" in fh.read() and not has_db_env_or_envfrom:
-                if target_tag == "1.0.16":
-                    print(
-                        f"[INFO]  {svc_name}: pinned to 1.0.16 (1.0.17+ requires DATABASE_URL or envFrom)",
-                        file=sys.stderr,
-                    )
-                else:
-                    errors.append(
-                        f"{svc_name}:{target_tag or 'latest'} requires DATABASE_URL in utils/db/db-service.ts, but rendered manifest defines no DATABASE_URL or envFrom"
-                    )
-
-for w in warnings:
-    print(f"[WARN]  {w}", file=sys.stderr)
-if errors:
-    for e in errors:
-        print(f"[ERROR] Manifest contract failed: {e}", file=sys.stderr)
-    sys.exit(1)
-PY
+  printf '%s\n' "${rendered}" | python3 "${ANTEC_ROOT}/scripts/lib/k8s_gates.py" check-contracts \
+    --svc "${SVC_NAME}" \
+    --repo-dir "${repo_dir}" \
+    --target-tag "${target_tag}"
 }
 
 check_k8s_refs_exist() {
   local rendered="$1"
   command -v python3 >/dev/null 2>&1 || return 0
   local refs
-  refs="$(ANTEC_RENDERED_MANIFEST="${rendered}" python3 - <<'PY'
-import os, re
-raw = os.environ.get("ANTEC_RENDERED_MANIFEST", "")
-seen = set()
-for m in re.finditer(r"(?m)(secretKeyRef|configMapKeyRef):\s*\n(?:[ \t]+[^\n]+\n){0,3}[ \t]+name:\s*[\"']?([A-Za-z0-9_.-]+)[\"']?", raw):
-    kind = "secret" if m.group(1) == "secretKeyRef" else "configmap"
-    key = (kind, m.group(2))
-    if key not in seen:
-        seen.add(key)
-        print(f"{kind}\t{m.group(2)}")
-PY
-)"
+  refs="$(printf '%s\n' "${rendered}" | python3 "${ANTEC_ROOT}/scripts/lib/k8s_gates.py" extract-refs)"
   [[ -n "${refs}" ]] || return 0
   local kind name
   while IFS=$'\t' read -r kind name; do
@@ -592,28 +416,7 @@ wait_for_release_ready() {
     if [[ "${elapsed}" -ge 25 ]]; then
       local pods_json
       pods_json="$(kubectl get pods -n "${ns}" -l "app.kubernetes.io/instance=${release}" -o json 2>/dev/null || true)"
-      bad_state="$(ANTEC_PODS_JSON="${pods_json}" python3 - "${start_ts}" <<'PY' 2>/dev/null || true
-import datetime, json, os, sys
-start_ts = int(sys.argv[1]) - 5
-bad_reasons = {"CrashLoopBackOff", "CreateContainerConfigError", "ImagePullBackOff", "ErrImagePull", "InvalidImageName"}
-raw_json = os.environ.get("ANTEC_PODS_JSON", "")
-if not raw_json:
-    sys.exit(0)
-data = json.loads(raw_json)
-for pod in data.get("items", []):
-    cts = pod.get("metadata", {}).get("creationTimestamp", "")
-    if not cts:
-        continue
-    ts = int(datetime.datetime.fromisoformat(cts.replace("Z", "+00:00")).timestamp())
-    if ts < start_ts:
-        continue
-    for cs in pod.get("status", {}).get("containerStatuses", []) + pod.get("status", {}).get("initContainerStatuses", []):
-        reason = cs.get("state", {}).get("waiting", {}).get("reason", "")
-        if reason in bad_reasons:
-            print(f"{pod['metadata']['name']} ({reason})")
-            sys.exit(0)
-PY
-)"
+      bad_state="$(printf '%s\n' "${pods_json}" | python3 "${ANTEC_ROOT}/scripts/lib/k8s_gates.py" fast-fail-pods --start-ts "${start_ts}" 2>/dev/null || true)"
       if [[ -n "${bad_state}" ]]; then
         log_err "Fast-failing rollout for ${release}: pod ${bad_state}"
         return 1
@@ -796,28 +599,16 @@ deploy_helm_service() {
   local target_tag="${TAG_OVERRIDE:-$(awk '/^appVersion:/ {gsub(/["'\'' ]/, "", $2); print $2}' "${chart_dir}/Chart.yaml")}"
   check_manifest_contracts "${rendered}" "${REPO_DIR_OVERRIDE:-${DEFAULT_REPO_DIR}}" "${target_tag}"
 
+  if [[ "${APPLY}" == "0" ]] && command -v kubeconform >/dev/null 2>&1; then
+    log_info "Running kubeconform schema check for ${RELEASE_NAME}..."
+    printf '%s\n' "${rendered}" | kubeconform -strict -ignore-missing-schemas
+  fi
+
   if [[ -n "${ANTEC_RESOURCE_TRACK_FILE:-}" ]] && command -v python3 >/dev/null 2>&1; then
-    ANTEC_RENDERED_MANIFEST="${rendered}" python3 - "${SVC_NAME}" "${NAMESPACE}" "${ANTEC_RESOURCE_TRACK_FILE}" <<'PY'
-import os, sys, yaml
-
-svc_name, default_ns, track_file = sys.argv[1], sys.argv[2], sys.argv[3]
-raw = os.environ.get("ANTEC_RENDERED_MANIFEST", "")
-tracked_kinds = {"ConfigMap", "Secret", "Service", "Deployment", "StatefulSet", "Ingress"}
-
-with open(track_file, "a", encoding="utf-8") as fh:
-    for doc in yaml.safe_load_all(raw):
-        if not isinstance(doc, dict):
-            continue
-        kind = doc.get("kind")
-        if kind not in tracked_kinds:
-            continue
-        meta = doc.get("metadata") or {}
-        name = meta.get("name")
-        if not name:
-            continue
-        ns = meta.get("namespace") or default_ns
-        fh.write(f"{svc_name}\t{kind}\t{ns}\t{name}\n")
-PY
+    printf '%s\n' "${rendered}" | python3 "${ANTEC_ROOT}/scripts/lib/k8s_gates.py" track-resources \
+      --svc "${SVC_NAME}" \
+      --default-ns "${NAMESPACE}" \
+      --track-file "${ANTEC_RESOURCE_TRACK_FILE}"
   fi
 
   local cluster_up=0
@@ -911,29 +702,7 @@ PY
   # If a StatefulSet pod was already in CrashLoopBackOff/Error before this upgrade, delete the stale pod so StatefulSet immediately recreates it with the new template.
   local stale_sts_pods stale_pod pods_raw_json
   pods_raw_json="$(kubectl get pods -n "${NAMESPACE}" -l "app.kubernetes.io/instance=${RELEASE_NAME}" -o json 2>/dev/null || true)"
-  stale_sts_pods="$(ANTEC_PODS_JSON="${pods_raw_json}" python3 - "${upgrade_start_ts}" <<'PY' 2>/dev/null || true
-import datetime, json, os, sys
-cutoff = int(sys.argv[1])
-raw = os.environ.get("ANTEC_PODS_JSON", "")
-if not raw:
-    sys.exit(0)
-for pod in json.loads(raw).get("items", []):
-    owners = [o.get("kind", "") for o in pod.get("metadata", {}).get("ownerReferences", [])]
-    if "StatefulSet" not in owners:
-        continue
-    cts = pod.get("metadata", {}).get("creationTimestamp", "")
-    if not cts:
-        continue
-    ts = int(datetime.datetime.fromisoformat(cts.replace("Z", "+00:00")).timestamp())
-    if ts >= cutoff:
-        continue
-    for cs in pod.get("status", {}).get("containerStatuses", []):
-        reason = cs.get("state", {}).get("waiting", {}).get("reason", "")
-        if reason in ("CrashLoopBackOff", "Error", "CreateContainerConfigError"):
-            print(pod["metadata"]["name"])
-            break
-PY
-)"
+  stale_sts_pods="$(printf '%s\n' "${pods_raw_json}" | python3 "${ANTEC_ROOT}/scripts/lib/k8s_gates.py" stale-sts-pods --cutoff-ts "${upgrade_start_ts}" 2>/dev/null || true)"
   while IFS= read -r stale_pod; do
     [[ -n "${stale_pod}" ]] || continue
     log_info "Deleting stale crashing StatefulSet pod ${stale_pod} so ${RELEASE_NAME} recreates it with updated template"

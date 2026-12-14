@@ -27,6 +27,10 @@ verify_prd_shopstr() {
   local rc=0
   local active_tag="${TAG_OVERRIDE:-$(awk '/^appVersion:/ {gsub(/["'\'' ]/, "", $2); print $2}' "${CHARTS_ROOT}/${CHART_NAME}/Chart.yaml")}"
   verify_https_endpoint "paintedravendesign.com" "/" || rc=1
+  if curl -sS --max-time 8 "https://paintedravendesign.com/" 2>/dev/null | grep -qE '"/shop/_custom-domain"|Domain Not Configured'; then
+    printf '[FAIL] https://paintedravendesign.com/ rendered /shop/_custom-domain (Domain Not Configured)\n' >&2
+    rc=1
+  fi
   if [[ "${active_tag}" != "1.0.16" ]]; then
     verify_https_endpoint "paintedravendesign.com" "/api/storefront/lookup?domain=paintedravendesign.com" "^(200|404)$" "application/json" || rc=1
   fi

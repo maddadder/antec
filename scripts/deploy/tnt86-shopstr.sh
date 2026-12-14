@@ -3,6 +3,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/deploy-common.sh"
 
 SVC_NAME="tnt86-shopstr"
 CHART_NAME="tnt86-shopstr"
+TIMEOUT="3m"
 DEFAULT_REPO_DIR="${ANTEC_REPO_BASE:-$([[ -d /home/antec/workspace/tnt86-shopstr ]] && echo /home/antec/workspace || echo "${HOME}/git")}/tnt86-shopstr"
 IMAGE_REPO="${ANTEC_REGISTRY:-localhost:32000}/tnt86-shopstr"
 
@@ -27,6 +28,10 @@ verify_tnt86_shopstr() {
   local rc=0
   local active_tag="${TAG_OVERRIDE:-$(awk '/^appVersion:/ {gsub(/["'\'' ]/, "", $2); print $2}' "${CHARTS_ROOT}/${CHART_NAME}/Chart.yaml")}"
   verify_https_endpoint "tnt86.com" "/" || rc=1
+  if curl -sS --max-time 8 "https://tnt86.com/" 2>/dev/null | grep -qE '"/shop/_custom-domain"|Domain Not Configured'; then
+    printf '[FAIL] https://tnt86.com/ rendered /shop/_custom-domain (Domain Not Configured)\n' >&2
+    rc=1
+  fi
   if [[ "${active_tag}" != "1.0.16" ]]; then
     verify_https_endpoint "tnt86.com" "/api/storefront/lookup?domain=tnt86.com" "^(200|404)$" "application/json" || rc=1
   fi

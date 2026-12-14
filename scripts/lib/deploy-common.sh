@@ -398,6 +398,84 @@ for doc in re.split(r"(?m)^---\s*$", raw):
     if re.search(r"\bDATABASE_URL\b|\benvFrom:", containers_section):
         has_db_env_or_envfrom = True
 
+try:
+    import yaml
+except ImportError as exc:
+    print(f"[ERROR] PyYAML (python3-yaml) is required for manifest contract checks: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+pod_templates = []
+services = []
+netpols = []
+for doc in yaml.safe_load_all(raw):
+    if not isinstance(doc, dict):
+        continue
+    kind = doc.get("kind")
+    if not kind:
+        continue
+    mname = str((doc.get("metadata") or {}).get("name") or svc_name)
+    spec = doc.get("spec") or {}
+    if kind in ("Deployment", "StatefulSet"):
+        tpl = spec.get("template") or {}
+        labels = {str(k): str(v) for k, v in ((tpl.get("metadata") or {}).get("labels") or {}).items()}
+        cports = set()
+        for c in ((tpl.get("spec") or {}).get("containers") or []):
+            if isinstance(c, dict):
+                for p in (c.get("ports") or []):
+                    if isinstance(p, dict):
+                        cp = p.get("containerPort")
+                        if isinstance(cp, int):
+                            cports.add(cp)
+                        elif isinstance(cp, str) and cp.isdigit():
+                            cports.add(int(cp))
+        pod_templates.append((f"{kind}/{mname}", labels, cports))
+    elif kind == "Service":
+        sel = {str(k): str(v) for k, v in (spec.get("selector") or {}).items()}
+        tports = []
+        for p in (spec.get("ports") or []):
+            if isinstance(p, dict):
+                tp = p.get("targetPort")
+                if isinstance(tp, int):
+                    tports.append(tp)
+                elif isinstance(tp, str) and tp.isdigit():
+                    tports.append(int(tp))
+        services.append((mname, sel, tports))
+    elif kind == "NetworkPolicy":
+        ml = {str(k): str(v) for k, v in ((spec.get("podSelector") or {}).get("matchLabels") or {}).items()}
+        iports = []
+        for rule in (spec.get("ingress") or []):
+            if isinstance(rule, dict):
+                for p in (rule.get("ports") or []):
+                    if isinstance(p, dict):
+                        pv = p.get("port")
+                        if isinstance(pv, int):
+                            iports.append(pv)
+                        elif isinstance(pv, str) and pv.isdigit():
+                            iports.append(int(pv))
+        netpols.append((mname, ml, iports))
+
+for sname, sel, tports in services:
+    if not sel or not tports:
+        continue
+    matched = [p for p in pod_templates if all(p[1].get(k) == v for k, v in sel.items())]
+    for pod_name, _, cports in matched:
+        for tp in tports:
+            if tp not in cports:
+                errors.append(
+                    f"Service/{sname}: targetPort {tp} is missing from matched {pod_name} containerPorts {sorted(cports)}"
+                )
+
+for npname, ml, iports in netpols:
+    if not ml or not iports:
+        continue
+    matched = [p for p in pod_templates if all(p[1].get(k) == v for k, v in ml.items())]
+    for pod_name, _, cports in matched:
+        for ip in iports:
+            if ip not in cports:
+                errors.append(
+                    f"NetworkPolicy/{npname}: ingress port {ip} is missing from matched {pod_name} containerPorts {sorted(cports)}"
+                )
+
 if repo_dir and os.path.isdir(repo_dir):
     dockerfile = os.path.join(repo_dir, "Dockerfile")
     if os.path.isfile(dockerfile):
@@ -717,6 +795,30 @@ deploy_helm_service() {
 
   local target_tag="${TAG_OVERRIDE:-$(awk '/^appVersion:/ {gsub(/["'\'' ]/, "", $2); print $2}' "${chart_dir}/Chart.yaml")}"
   check_manifest_contracts "${rendered}" "${REPO_DIR_OVERRIDE:-${DEFAULT_REPO_DIR}}" "${target_tag}"
+
+  if [[ -n "${ANTEC_RESOURCE_TRACK_FILE:-}" ]] && command -v python3 >/dev/null 2>&1; then
+    ANTEC_RENDERED_MANIFEST="${rendered}" python3 - "${SVC_NAME}" "${NAMESPACE}" "${ANTEC_RESOURCE_TRACK_FILE}" <<'PY'
+import os, sys, yaml
+
+svc_name, default_ns, track_file = sys.argv[1], sys.argv[2], sys.argv[3]
+raw = os.environ.get("ANTEC_RENDERED_MANIFEST", "")
+tracked_kinds = {"ConfigMap", "Secret", "Service", "Deployment", "StatefulSet", "Ingress"}
+
+with open(track_file, "a", encoding="utf-8") as fh:
+    for doc in yaml.safe_load_all(raw):
+        if not isinstance(doc, dict):
+            continue
+        kind = doc.get("kind")
+        if kind not in tracked_kinds:
+            continue
+        meta = doc.get("metadata") or {}
+        name = meta.get("name")
+        if not name:
+            continue
+        ns = meta.get("namespace") or default_ns
+        fh.write(f"{svc_name}\t{kind}\t{ns}\t{name}\n")
+PY
+  fi
 
   local cluster_up=0
   if check_cluster_reachable; then

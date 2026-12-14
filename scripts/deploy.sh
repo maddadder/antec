@@ -125,6 +125,32 @@ run_scrub_keys() {
   fi
 }
 
+check_cross_chart_resources() {
+  local track_file="$1"
+  [[ -f "${track_file}" ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "${track_file}" <<'PY'
+import sys
+
+track_file = sys.argv[1]
+seen = {}
+with open(track_file, "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        svc, kind, ns, name = line.split("\t", 3)
+        key = (kind, ns, name)
+        if key in seen and seen[key] != svc:
+            print(
+                f"[ERROR] Cross-chart resource collision in namespace '{ns}': {kind}/{name} declared by both '{seen[key]}' and '{svc}'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        seen[key] = svc
+PY
+}
+
 run_all_services() {
   local include_guarded=0
   local -a forward_args=()
@@ -136,17 +162,34 @@ run_all_services() {
       forward_args+=("${arg}")
     fi
   done
+  local track_file
+  track_file="$(mktemp)"
   local svc
   for svc in "${APP_SERVICES[@]}"; do
     log_info "=== ${svc} ==="
-    "${DEPLOY_DIR}/${svc}.sh" "${forward_args[@]}"
+    if ! ANTEC_RESOURCE_TRACK_FILE="${track_file}" "${DEPLOY_DIR}/${svc}.sh" "${forward_args[@]}"; then
+      rm -f "${track_file}"
+      return 1
+    fi
+    if ! check_cross_chart_resources "${track_file}"; then
+      rm -f "${track_file}"
+      die "Aborting: cross-chart resource name collision detected"
+    fi
   done
   if [[ "${include_guarded}" == "1" ]]; then
     for svc in "${GUARDED_SERVICES[@]}"; do
       log_info "=== ${svc} (guarded) ==="
-      "${DEPLOY_DIR}/${svc}.sh" "${forward_args[@]}"
+      if ! ANTEC_RESOURCE_TRACK_FILE="${track_file}" "${DEPLOY_DIR}/${svc}.sh" "${forward_args[@]}"; then
+        rm -f "${track_file}"
+        return 1
+      fi
+      if ! check_cross_chart_resources "${track_file}"; then
+        rm -f "${track_file}"
+        die "Aborting: cross-chart resource name collision detected"
+      fi
     done
   fi
+  rm -f "${track_file}"
 }
 
 has_mutating_or_alt_flag() {
@@ -311,6 +354,31 @@ run_self_test() {
     die "self-test failed: check_manifest_contracts accepted shopstr:1.0.17 without DATABASE_URL on main containers"
   fi
   rm -rf "${tmp_repo}"
+
+  local bad_netpol bad_svc_tport
+  bad_netpol=$'---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web-client\nspec:\n  template:\n    metadata:\n      labels:\n        app: web-client\n    spec:\n      securityContext:\n        runAsNonRoot: true\n        runAsUser: 1000\n      containers:\n      - name: web\n        image: nginx:1.27\n        ports:\n        - containerPort: 8080\n---\napiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: web-client\nspec:\n  podSelector:\n    matchLabels:\n      app: web-client\n  ingress:\n  - ports:\n    - port: 80'
+  if (SVC_NAME="web-client" check_manifest_contracts "${bad_netpol}" "" "1.0.0" 2>/dev/null); then
+    die "self-test failed: check_manifest_contracts accepted NetworkPolicy ingress port 80 missing from pod containerPorts [8080]"
+  fi
+
+  bad_svc_tport=$'---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web-client\nspec:\n  template:\n    metadata:\n      labels:\n        app: web-client\n    spec:\n      securityContext:\n        runAsNonRoot: true\n        runAsUser: 1000\n      containers:\n      - name: web\n        image: nginx:1.27\n        ports:\n        - containerPort: 8080\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: web-client\nspec:\n  selector:\n    app: web-client\n  ports:\n  - port: 80\n    targetPort: 9090'
+  if (SVC_NAME="web-client" check_manifest_contracts "${bad_svc_tport}" "" "1.0.0" 2>/dev/null); then
+    die "self-test failed: check_manifest_contracts accepted Service targetPort 9090 missing from pod containerPorts [8080]"
+  fi
+
+  local tmp_track
+  tmp_track="$(mktemp)"
+  printf '%s\n' $'chart-a\tConfigMap\tdefault\tshared-schema\nchart-b\tConfigMap\tdefault\tshared-schema' > "${tmp_track}"
+  if (check_cross_chart_resources "${tmp_track}" 2>/dev/null); then
+    rm -f "${tmp_track}"
+    die "self-test failed: check_cross_chart_resources accepted cross-chart ConfigMap collision in same namespace"
+  fi
+  printf '%s\n' $'chart-a\tConfigMap\tdefault\tshared-schema\nchart-b\tConfigMap\tother\tshared-schema' > "${tmp_track}"
+  if ! (check_cross_chart_resources "${tmp_track}" 2>/dev/null); then
+    rm -f "${tmp_track}"
+    die "self-test failed: check_cross_chart_resources rejected same ConfigMap name in different namespaces"
+  fi
+  rm -f "${tmp_track}"
 
   # 3. docs --check negative drift test
   local expected_doc drifted_doc

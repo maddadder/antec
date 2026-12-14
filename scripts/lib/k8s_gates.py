@@ -81,9 +81,13 @@ def check_manifest_contracts(
     has_any_uid = False
     has_db_env_or_envfrom = False
 
-    pod_templates: List[Tuple[str, Dict[str, str], Set[int]]] = []
-    services: List[Tuple[str, Dict[str, str], List[int]]] = []
-    netpols: List[Tuple[str, Dict[str, str], List[int]]] = []
+    pod_templates: List[Tuple[str, Dict[str, str], Set[int], Dict[str, int]]] = []
+    services: List[Tuple[str, Dict[str, str], List[Any]]] = []
+    services_by_name: Dict[str, Tuple[Set[int], Set[str]]] = {}
+    netpols: List[Tuple[str, Dict[str, str], List[Any]]] = []
+    ingresses: List[Tuple[str, Dict[str, Any]]] = []
+    declared_cms: Set[str] = set()
+    referenced_cms: List[Tuple[str, str]] = []
 
     for doc in yaml.safe_load_all(raw_yaml):
         if not isinstance(doc, dict):
@@ -93,6 +97,9 @@ def check_manifest_contracts(
             continue
         mname = str((doc.get("metadata") or {}).get("name") or svc_name)
         spec = doc.get("spec") or {}
+
+        if kind == "ConfigMap":
+            declared_cms.add(mname)
 
         if kind in WORKLOAD_KINDS:
             doc_name = f"{kind}/{mname}"
@@ -108,6 +115,24 @@ def check_manifest_contracts(
 
                 containers = [c for c in (pod_spec.get("containers") or []) if isinstance(c, dict)]
                 init_containers = [c for c in (pod_spec.get("initContainers") or []) if isinstance(c, dict)]
+
+                for vol in (pod_spec.get("volumes") or []):
+                    if isinstance(vol, dict):
+                        cm_obj = vol.get("configMap")
+                        if isinstance(cm_obj, dict) and cm_obj.get("name"):
+                            referenced_cms.append((doc_name, str(cm_obj["name"])))
+
+                for c in containers + init_containers:
+                    for ef in (c.get("envFrom") or []):
+                        if isinstance(ef, dict):
+                            cm_ref = ef.get("configMapRef")
+                            if isinstance(cm_ref, dict) and cm_ref.get("name"):
+                                referenced_cms.append((doc_name, str(cm_ref["name"])))
+                    for env_entry in (c.get("env") or []):
+                        if isinstance(env_entry, dict):
+                            cm_key_ref = (env_entry.get("valueFrom") or {}).get("configMapKeyRef")
+                            if isinstance(cm_key_ref, dict) and cm_key_ref.get("name"):
+                                referenced_cms.append((doc_name, str(cm_key_ref["name"])))
 
                 if any(u > 0 for u in uids):
                     for c in containers + init_containers:
@@ -154,57 +179,128 @@ def check_manifest_contracts(
         if kind in ("Deployment", "StatefulSet"):
             tpl = spec.get("template") or {}
             labels = {str(k): str(v) for k, v in ((tpl.get("metadata") or {}).get("labels") or {}).items()}
-            cports: Set[int] = set()
+            cports_num: Set[int] = set()
+            cports_named: Dict[str, int] = {}
             for c in ((tpl.get("spec") or {}).get("containers") or []):
                 if isinstance(c, dict):
                     for p in (c.get("ports") or []):
                         if isinstance(p, dict):
                             cp = _as_int_port(p.get("containerPort"))
                             if cp is not None:
-                                cports.add(cp)
-            pod_templates.append((f"{kind}/{mname}", labels, cports))
+                                cports_num.add(cp)
+                                if p.get("name"):
+                                    cports_named[str(p["name"])] = cp
+            pod_templates.append((f"{kind}/{mname}", labels, cports_num, cports_named))
         elif kind == "Service":
             sel = {str(k): str(v) for k, v in (spec.get("selector") or {}).items()}
-            tports: List[int] = []
+            tports: List[Any] = []
+            svc_port_nums: Set[int] = set()
+            svc_port_names: Set[str] = set()
             for p in (spec.get("ports") or []):
                 if isinstance(p, dict):
-                    tp = _as_int_port(p.get("targetPort"))
-                    if tp is not None:
-                        tports.append(tp)
+                    sp_num = _as_int_port(p.get("port"))
+                    if sp_num is not None:
+                        svc_port_nums.add(sp_num)
+                    if p.get("name"):
+                        svc_port_names.add(str(p["name"]))
+                    tp = p.get("targetPort")
+                    tp_int = _as_int_port(tp)
+                    if tp_int is not None:
+                        tports.append(tp_int)
+                    elif isinstance(tp, str) and tp.strip():
+                        tports.append(tp.strip())
             services.append((mname, sel, tports))
+            services_by_name[mname] = (svc_port_nums, svc_port_names)
         elif kind == "NetworkPolicy":
             ml = {str(k): str(v) for k, v in ((spec.get("podSelector") or {}).get("matchLabels") or {}).items()}
-            iports: List[int] = []
+            iports: List[Any] = []
             for rule in (spec.get("ingress") or []):
                 if isinstance(rule, dict):
                     for p in (rule.get("ports") or []):
                         if isinstance(p, dict):
-                            pv = _as_int_port(p.get("port"))
-                            if pv is not None:
-                                iports.append(pv)
+                            pv = p.get("port")
+                            pv_int = _as_int_port(pv)
+                            if pv_int is not None:
+                                iports.append(pv_int)
+                            elif isinstance(pv, str) and pv.strip():
+                                iports.append(pv.strip())
             netpols.append((mname, ml, iports))
+        elif kind == "Ingress":
+            ingresses.append((mname, spec))
+
+    if declared_cms:
+        for doc_name, cm_name in referenced_cms:
+            if cm_name not in declared_cms:
+                errors.append(
+                    f"{doc_name}: references ConfigMap '{cm_name}' which is missing from chart ConfigMaps {sorted(declared_cms)}"
+                )
 
     for sname, sel, tports in services:
         if not sel or not tports:
             continue
         matched = [p for p in pod_templates if all(p[1].get(k) == v for k, v in sel.items())]
-        for pod_name, _, cports in matched:
+        for pod_name, _, cports_num, cports_named in matched:
             for tp in tports:
-                if tp not in cports:
+                if isinstance(tp, int):
+                    if tp not in cports_num:
+                        errors.append(
+                            f"Service/{sname}: targetPort {tp} is missing from matched {pod_name} containerPorts {sorted(cports_num)}"
+                        )
+                elif tp not in cports_named:
                     errors.append(
-                        f"Service/{sname}: targetPort {tp} is missing from matched {pod_name} containerPorts {sorted(cports)}"
+                        f"Service/{sname}: named targetPort '{tp}' is missing from matched {pod_name} named containerPorts {sorted(cports_named)}"
                     )
 
     for npname, ml, iports in netpols:
         if not ml or not iports:
             continue
         matched = [p for p in pod_templates if all(p[1].get(k) == v for k, v in ml.items())]
-        for pod_name, _, cports in matched:
+        for pod_name, _, cports_num, cports_named in matched:
             for ip in iports:
-                if ip not in cports:
+                if isinstance(ip, int):
+                    if ip not in cports_num:
+                        errors.append(
+                            f"NetworkPolicy/{npname}: ingress port {ip} is missing from matched {pod_name} containerPorts {sorted(cports_num)}"
+                        )
+                elif ip not in cports_named:
                     errors.append(
-                        f"NetworkPolicy/{npname}: ingress port {ip} is missing from matched {pod_name} containerPorts {sorted(cports)}"
+                        f"NetworkPolicy/{npname}: named ingress port '{ip}' is missing from matched {pod_name} named containerPorts {sorted(cports_named)}"
                     )
+
+    for iname, ispec in ingresses:
+        backends: List[Dict[str, Any]] = []
+        default_be = (ispec.get("defaultBackend") or {}).get("service")
+        if isinstance(default_be, dict):
+            backends.append(default_be)
+        for rule in (ispec.get("rules") or []):
+            if not isinstance(rule, dict):
+                continue
+            for path in ((rule.get("http") or {}).get("paths") or []):
+                if isinstance(path, dict):
+                    bsvc = (path.get("backend") or {}).get("service")
+                    if isinstance(bsvc, dict):
+                        backends.append(bsvc)
+        for bsvc in backends:
+            bname = str(bsvc.get("name") or "")
+            if not bname:
+                continue
+            if bname not in services_by_name:
+                errors.append(
+                    f"Ingress/{iname}: backend service '{bname}' not found in chart Services {sorted(services_by_name)}"
+                )
+                continue
+            svc_nums, svc_names = services_by_name[bname]
+            bport = bsvc.get("port") or {}
+            bport_num = _as_int_port(bport.get("number"))
+            bport_name = bport.get("name")
+            if bport_num is not None and bport_num not in svc_nums:
+                errors.append(
+                    f"Ingress/{iname}: backend service '{bname}' port {bport_num} not found in Service ports {sorted(svc_nums)}"
+                )
+            elif bport_name and str(bport_name) not in svc_names:
+                errors.append(
+                    f"Ingress/{iname}: backend service '{bname}' named port '{bport_name}' not found in Service port names {sorted(svc_names)}"
+                )
 
     if repo_dir and os.path.isdir(repo_dir):
         dockerfile = os.path.join(repo_dir, "Dockerfile")
@@ -231,19 +327,36 @@ def check_manifest_contracts(
 
 
 def extract_k8s_refs(raw_yaml: str) -> List[Tuple[str, str]]:
-    """Return unique (secret|configmap, name) pairs referenced via secretKeyRef/configMapKeyRef."""
+    """Return unique external (secret|configmap, name) pairs referenced by workloads."""
     refs: List[Tuple[str, str]] = []
     seen: Set[Tuple[str, str]] = set()
+    declared: Set[Tuple[str, str]] = set()
+
+    def add_ref(ref_kind: str, name: Any) -> None:
+        if not name:
+            return
+        pair = (ref_kind, str(name))
+        if pair not in seen:
+            seen.add(pair)
+            refs.append(pair)
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
-            for key, ref_kind in (("secretKeyRef", "secret"), ("configMapKeyRef", "configmap")):
+            for key, ref_kind in (
+                ("secretKeyRef", "secret"),
+                ("configMapKeyRef", "configmap"),
+                ("secretRef", "secret"),
+                ("configMapRef", "configmap"),
+            ):
                 ref_obj = node.get(key)
-                if isinstance(ref_obj, dict) and ref_obj.get("name"):
-                    pair = (ref_kind, str(ref_obj["name"]))
-                    if pair not in seen:
-                        seen.add(pair)
-                        refs.append(pair)
+                if isinstance(ref_obj, dict):
+                    add_ref(ref_kind, ref_obj.get("name"))
+            cm_vol = node.get("configMap")
+            if isinstance(cm_vol, dict):
+                add_ref("configmap", cm_vol.get("name"))
+            sec_vol = node.get("secret")
+            if isinstance(sec_vol, dict):
+                add_ref("secret", sec_vol.get("secretName"))
             for v in node.values():
                 walk(v)
         elif isinstance(node, list):
@@ -251,9 +364,16 @@ def extract_k8s_refs(raw_yaml: str) -> List[Tuple[str, str]]:
                 walk(item)
 
     for doc in yaml.safe_load_all(raw_yaml):
-        if isinstance(doc, dict):
-            walk(doc)
-    return refs
+        if not isinstance(doc, dict):
+            continue
+        kind = doc.get("kind")
+        mname = (doc.get("metadata") or {}).get("name")
+        if kind == "ConfigMap" and mname:
+            declared.add(("configmap", str(mname)))
+        elif kind == "Secret" and mname:
+            declared.add(("secret", str(mname)))
+        walk(doc)
+    return [pair for pair in refs if pair not in declared]
 
 
 def record_tracked_resources(raw_yaml: str, svc_name: str, default_ns: str, track_file: str) -> None:

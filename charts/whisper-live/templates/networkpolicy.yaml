@@ -44,4 +44,4 @@ spec:
               kubernetes.io/metadata.name: ingress
       ports:
         - protocol: TCP
-          port: 80
+          port: 8080

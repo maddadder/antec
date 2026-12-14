@@ -96,7 +96,7 @@ spec:
       volumes:
         - name: shopstr-schema
           configMap:
-            name: shopstr-schema
+            name: {{ include "paintedravendesign-shopstr.fullname" . }}-schema
         - name: paintedravendesign-shopstr-data
           persistentVolumeClaim:
             claimName: paintedravendesign-shopstr-data-pvc

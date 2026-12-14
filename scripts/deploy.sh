@@ -129,26 +129,7 @@ check_cross_chart_resources() {
   local track_file="$1"
   [[ -f "${track_file}" ]] || return 0
   command -v python3 >/dev/null 2>&1 || return 0
-  python3 - "${track_file}" <<'PY'
-import sys
-
-track_file = sys.argv[1]
-seen = {}
-with open(track_file, "r", encoding="utf-8") as fh:
-    for line in fh:
-        line = line.rstrip("\n")
-        if not line:
-            continue
-        svc, kind, ns, name = line.split("\t", 3)
-        key = (kind, ns, name)
-        if key in seen and seen[key] != svc:
-            print(
-                f"[ERROR] Cross-chart resource collision in namespace '{ns}': {kind}/{name} declared by both '{seen[key]}' and '{svc}'",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        seen[key] = svc
-PY
+  python3 "${SCRIPT_DIR}/lib/k8s_gates.py" check-collisions --track-file "${track_file}"
 }
 
 run_all_services() {

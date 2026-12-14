@@ -1,3 +1,5 @@
+name: antec_devcontainer
+
 services:
   antec-sandbox:
     build:

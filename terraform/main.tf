@@ -16,6 +16,11 @@ resource "azurerm_virtual_network" "homelabrg-vnet" {
   }
 }
 
+locals {
+  aci_subnet_cidr        = "10.10.2.0/29"
+  aci_usable_backend_ips = [for offset in [4, 5, 6] : cidrhost(local.aci_subnet_cidr, offset)]
+}
+
 resource "azurerm_subnet" "homelabrg-subnet" {
   name                 = "homelabrgSubnet" # do not rename
   resource_group_name  = azurerm_resource_group.homelabrg.name
@@ -30,6 +35,21 @@ resource "azurerm_subnet" "homelabrg-subnet" {
     }
   }
 
+}
+
+resource "azurerm_subnet" "homelabrg-subnet-aci" {
+  name                 = "homelabrgSubnetAci"
+  resource_group_name  = azurerm_resource_group.homelabrg.name
+  virtual_network_name = azurerm_virtual_network.homelabrg-vnet.name
+  address_prefixes     = [local.aci_subnet_cidr]
+
+  delegation {
+    name = "aci-delegation"
+    service_delegation {
+      name    = "Microsoft.ContainerInstance/containerGroups"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/action"]
+    }
+  }
 }
 
 
@@ -63,6 +83,11 @@ resource "azurerm_nat_gateway_public_ip_association" "homelabrg" {
 
 resource "azurerm_subnet_nat_gateway_association" "homelabrg_delegated" {
   subnet_id      = azurerm_subnet.homelabrg-subnet.id
+  nat_gateway_id = azurerm_nat_gateway.homelabrg.id
+}
+
+resource "azurerm_subnet_nat_gateway_association" "homelabrg_aci" {
+  subnet_id      = azurerm_subnet.homelabrg-subnet-aci.id
   nat_gateway_id = azurerm_nat_gateway.homelabrg.id
 }
 
@@ -150,13 +175,12 @@ resource "azurerm_lb_backend_address_pool" "homelabrg" {
 
 }
 
-resource "azurerm_lb_backend_address_pool_address" "homelabrg_ip_one" {
-  name                    = "homelabrg-ip-one"
+resource "azurerm_lb_backend_address_pool_address" "homelabrg_aci_pool" {
+  for_each                = toset(local.aci_usable_backend_ips)
+  name                    = "homelabrg-aci-${replace(each.value, ".", "-")}"
   backend_address_pool_id = azurerm_lb_backend_address_pool.homelabrg.id
   virtual_network_id      = azurerm_virtual_network.homelabrg-vnet.id
-  ip_address              = azurerm_container_group.homelab_container_group.ip_address
-  #ip_address                         = azurerm_network_interface.homelabrg_non_delegated.ip_configuration[0].private_ip_address
-  #backend_address_ip_configuration_id = azurerm_lb.homelabrg.frontend_ip_configuration[0].id
+  ip_address              = each.value
 }
 
 
@@ -174,7 +198,7 @@ resource "azurerm_network_security_group" "homelab_nsg" {
     source_port_range          = "*"
     destination_port_range     = "80"
     source_address_prefixes    = var.allowed_http_cidrs
-    destination_address_prefix = "10.10.0.0/24"
+    destination_address_prefix = local.aci_subnet_cidr
   }
 
   security_rule {
@@ -186,7 +210,7 @@ resource "azurerm_network_security_group" "homelab_nsg" {
     source_port_range          = "*"
     destination_port_range     = "443"
     source_address_prefixes    = var.allowed_http_cidrs
-    destination_address_prefix = "10.10.0.0/24"
+    destination_address_prefix = local.aci_subnet_cidr
   }
 
   security_rule {
@@ -198,7 +222,7 @@ resource "azurerm_network_security_group" "homelab_nsg" {
     source_port_range          = "*"
     destination_port_ranges    = ["80", "443"]
     source_address_prefix      = "AzureLoadBalancer"
-    destination_address_prefix = "10.10.0.0/24"
+    destination_address_prefix = local.aci_subnet_cidr
   }
 
   security_rule {
@@ -221,7 +245,7 @@ resource "azurerm_network_security_group" "homelab_nsg" {
     protocol                     = "Tcp"
     source_port_range            = "*"
     destination_port_range       = tostring(var.origin_port)
-    source_address_prefix        = "10.10.0.0/24"
+    source_address_prefix        = local.aci_subnet_cidr
     destination_address_prefixes = var.allowed_egress_cidrs
   }
 
@@ -233,7 +257,7 @@ resource "azurerm_network_security_group" "homelab_nsg" {
     protocol                   = "Udp"
     source_port_range          = "*"
     destination_port_range     = "53"
-    source_address_prefix      = "10.10.0.0/24"
+    source_address_prefix      = local.aci_subnet_cidr
     destination_address_prefix = "168.63.129.16"
   }
 
@@ -245,7 +269,7 @@ resource "azurerm_network_security_group" "homelab_nsg" {
     protocol                   = "Tcp"
     source_port_range          = "*"
     destination_port_range     = "53"
-    source_address_prefix      = "10.10.0.0/24"
+    source_address_prefix      = local.aci_subnet_cidr
     destination_address_prefix = "168.63.129.16"
   }
 
@@ -264,6 +288,11 @@ resource "azurerm_network_security_group" "homelab_nsg" {
 
 resource "azurerm_subnet_network_security_group_association" "homelabrg_delegated" {
   subnet_id                 = azurerm_subnet.homelabrg-subnet.id
+  network_security_group_id = azurerm_network_security_group.homelab_nsg.id
+}
+
+resource "azurerm_subnet_network_security_group_association" "homelabrg_aci" {
+  subnet_id                 = azurerm_subnet.homelabrg-subnet-aci.id
   network_security_group_id = azurerm_network_security_group.homelab_nsg.id
 }
 
@@ -291,8 +320,8 @@ resource "azurerm_container_group" "homelab_container_group" {
   restart_policy      = "Always"
 
   depends_on = [
-    azurerm_subnet_network_security_group_association.homelabrg_delegated,
-    azurerm_subnet_nat_gateway_association.homelabrg_delegated,
+    azurerm_subnet_network_security_group_association.homelabrg_aci,
+    azurerm_subnet_nat_gateway_association.homelabrg_aci,
   ]
 
   container {
@@ -367,7 +396,7 @@ resource "azurerm_container_group" "homelab_container_group" {
   ]
 }
 
-subnet_ids      = [azurerm_subnet.homelabrg-subnet.id]
+subnet_ids      = [azurerm_subnet.homelabrg-subnet-aci.id]
 ip_address_type = "Private"
 
 }

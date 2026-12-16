@@ -91,7 +91,7 @@ if [[ "${1:-}" == "--external" ]]; then
       VNET_NAME="$(az network vnet list -g "$DEF_RG" --query "[0].name" -o tsv 2>/dev/null || true)"
       NAT_GW_ID=""
       if [[ -n "$VNET_NAME" ]]; then
-        NAT_GW_ID="$(az network vnet subnet list -g "$DEF_RG" --vnet-name "$VNET_NAME" --query "[?name=='homelabrgSubnet'].natGateway.id | [0]" -o tsv 2>/dev/null || true)"
+        NAT_GW_ID="$(az network vnet subnet list -g "$DEF_RG" --vnet-name "$VNET_NAME" --query "[?name=='homelabrgSubnetAci' || name=='homelabrgSubnet'].natGateway.id | [0]" -o tsv 2>/dev/null || true)"
       fi
       EGRESS_PIP="$(az network public-ip list -g "$DEF_RG" --query "[?contains(name, 'EgressPublicIP')].ipAddress | [0]" -o tsv 2>/dev/null || true)"
       # shellcheck disable=SC2016

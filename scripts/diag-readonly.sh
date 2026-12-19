@@ -185,6 +185,81 @@ if [[ "${1:-}" == "--external" ]]; then
     else
       fail "External HLS segment fetch failed (curl_rc=${SEG_RC} http=${SEG_CODE} ssl_verify=${SEG_SSL})"
     fi
+
+    # Security header matrix check (presence, exact value, count==1, CORS, no 4xx Cache-Control)
+    check_hdr_route() {
+      local method="$1" path="$2" exp_code="$3" expect_cors="$4" expect_cc="$5" extra_hdr="${6:-}"
+      local hfile="$TMP/hdr_check.txt"
+      local -a margs=()
+      if [[ "$method" == "HEAD" ]]; then
+        margs=(-I)
+      else
+        margs=(-X "$method")
+      fi
+      if [[ -n "$extra_hdr" ]]; then
+        margs+=(-H "$extra_hdr")
+      fi
+      set +e
+      local code
+      code="$(curl -sS --connect-timeout 5 -D "$hfile" -o /dev/null -w '%{http_code}' "${margs[@]}" ${RESOLVE_ARGS[@]+"${RESOLVE_ARGS[@]}"} "https://$HOST$path" 2>/dev/null)"
+      local rc=$?
+      set -e
+      if [[ "$rc" -ne 0 || "$code" != "$exp_code" ]]; then
+        HDR_ERRS="${HDR_ERRS} ${method}:${path}(got=${code:-000},exp=${exp_code})"
+        return
+      fi
+      local hdr_spec hname hval cnt actual
+      for hdr_spec in \
+        'strict-transport-security|max-age=31536000; includeSubDomains' \
+        'x-content-type-options|nosniff' \
+        "content-security-policy|default-src 'none'; sandbox" \
+        'referrer-policy|no-referrer' \
+        'x-frame-options|DENY'; do
+        hname="${hdr_spec%%|*}"
+        hval="${hdr_spec#*|}"
+        cnt="$(awk -F: -v k="$hname" 'tolower($1)==k{c++} END{print c+0}' "$hfile")"
+        if [[ "$cnt" -ne 1 ]]; then
+          HDR_ERRS="${HDR_ERRS} ${method}:${path}(${hname}:count=${cnt})"
+          continue
+        fi
+        actual="$(awk -F: -v k="$hname" 'tolower($1)==k{sub(/^[^:]*:[[:space:]]*/,""); sub(/\r$/,""); print}' "$hfile")"
+        if [[ "$actual" != "$hval" ]]; then
+          HDR_ERRS="${HDR_ERRS} ${method}:${path}(${hname}:mismatch)"
+        fi
+      done
+      local cc_cnt
+      cc_cnt="$(awk -F: 'tolower($1)=="cache-control"{c++} END{print c+0}' "$hfile")"
+      if [[ "$expect_cc" == "yes" && "$cc_cnt" -ne 1 ]]; then
+        HDR_ERRS="${HDR_ERRS} ${method}:${path}(cache-control:count=${cc_cnt})"
+      elif [[ "$expect_cc" == "no" && "$cc_cnt" -ne 0 ]]; then
+        HDR_ERRS="${HDR_ERRS} ${method}:${path}(cache-control:unexpected=${cc_cnt})"
+      fi
+      local cors_cnt
+      cors_cnt="$(awk -F: 'tolower($1)=="access-control-allow-origin"{c++} END{print c+0}' "$hfile")"
+      if [[ "$expect_cors" == "yes" && "$cors_cnt" -ne 1 ]]; then
+        HDR_ERRS="${HDR_ERRS} ${method}:${path}(acao:count=${cors_cnt})"
+      fi
+    }
+    HDR_ERRS=""
+    SEG_PATH="/${SEG_REL#/}"
+    check_hdr_route GET     "/healthz"          200 no  no
+    check_hdr_route GET     "/probe.svg"        404 no  no
+    check_hdr_route GET     "/index.m3u8"       200 yes yes
+    check_hdr_route HEAD    "/index.m3u8"       200 yes yes
+    check_hdr_route OPTIONS "/index.m3u8"       204 yes no
+    check_hdr_route PUT     "/index.m3u8"       403 yes no
+    check_hdr_route HEAD    "$SEG_PATH"         200 yes yes
+    check_hdr_route GET     "$SEG_PATH"         206 yes yes "Range: bytes=0-15"
+    check_hdr_route OPTIONS "$SEG_PATH"         204 yes no
+    check_hdr_route HEAD    "/seg_0.ts"         404 yes no
+    check_hdr_route GET     "/seg_0.ts"         404 yes no  "Range: bytes=0-15"
+    check_hdr_route PUT     "/ingest/_probe"    401 no  no
+    check_hdr_route GET     "/ingest/index.m3u8" 403 no no
+    if [[ -z "$HDR_ERRS" ]]; then
+      ok "External HLS security header matrix passed (13 route/method checks, count==1, no 4xx Cache-Control)"
+    else
+      fail "External HLS security header matrix failed:${HDR_ERRS}"
+    fi
   else
     fail "External HLS playlist fetch failed (curl_rc=${M3U8_RC} http=${M3U8_CODE} ssl_verify=${M3U8_SSL})"
   fi
@@ -424,14 +499,32 @@ fi
 # 2. MicroK8s Origin: Drift check + hls-origin Ready (+ redacted waiting/termination reason & last error line)
 LIVE_CM="$(kubectl get configmap hls-origin-nginx-conf -n default -o jsonpath='{.data.nginx\.conf\.template}' 2>/dev/null || true)"
 LIVE_CMD="$(kubectl get deploy hls-origin -n default -o jsonpath='{.spec.template.spec.containers[0].command}' 2>/dev/null || true)"
+LIVE_CKSUM="$(kubectl get deploy hls-origin -n default -o jsonpath='{.spec.template.metadata.annotations.checksum/config}' 2>/dev/null || true)"
 LIVE_ACC="$(kubectl get ingress hls-origin -n default -o jsonpath='{.metadata.annotations.nginx\.ingress\.kubernetes\.io/enable-access-log}' 2>/dev/null || true)"
 
 if [[ -z "$LIVE_CM" || -z "$LIVE_CMD" ]]; then
   fail "hls-origin ConfigMap or Deployment not found in cluster (run helm upgrade --install hls-origin)"
-elif ! grep -q 'map_hash_bucket_size' <<<"$LIVE_CM" || ! grep -q '\-e /dev/stderr' <<<"$LIVE_CMD"; then
-  fail "Cluster drift: live hls-origin is stale (missing map_hash_bucket_size or -e /dev/stderr; run helm upgrade hls-origin)"
 else
-  ok "Cluster hls-origin manifests match hardened chart"
+  CM_DRIFT=""
+  grep -q 'map_hash_bucket_size' <<<"$LIVE_CM" || CM_DRIFT="${CM_DRIFT} map_hash_bucket_size"
+  grep -q '\-e /dev/stderr' <<<"$LIVE_CMD" || CM_DRIFT="${CM_DRIFT} -e_stderr"
+  [[ -n "$LIVE_CKSUM" ]] || CM_DRIFT="${CM_DRIFT} checksum/config"
+  for req_hdr in \
+    'Strict-Transport-Security' \
+    'X-Content-Type-Options' \
+    'Content-Security-Policy' \
+    'Referrer-Policy' \
+    'X-Frame-Options'; do
+    grep -qF "$req_hdr" <<<"$LIVE_CM" || CM_DRIFT="${CM_DRIFT} missing:${req_hdr}"
+  done
+  if grep -Eq 'add_header[[:space:]]+Cache-Control[^;]*always' <<<"$LIVE_CM"; then
+    CM_DRIFT="${CM_DRIFT} cache_control_always"
+  fi
+  if [[ -n "$CM_DRIFT" ]]; then
+    fail "Cluster drift: live hls-origin is stale (${CM_DRIFT# }; run helm upgrade hls-origin)"
+  else
+    ok "Cluster hls-origin manifests match hardened chart (headers, no-4xx Cache-Control, checksum/config)"
+  fi
 fi
 
 if [[ "$LIVE_ACC" == "false" ]]; then

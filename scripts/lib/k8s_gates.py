@@ -22,6 +22,149 @@ FAST_FAIL_REASONS = {
 }
 STALE_STS_REASONS = {"CrashLoopBackOff", "Error", "CreateContainerConfigError"}
 
+HLS_REQUIRED_SECURITY_HEADERS: Dict[str, str] = {
+    "strict-transport-security": "max-age=31536000; includeSubDomains",
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'; sandbox",
+    "referrer-policy": "no-referrer",
+    "x-frame-options": "DENY",
+}
+
+
+def _tokenize_nginx(text: str) -> List[str]:
+    """Tokenize nginx config into words, quoted strings, '{', '}', and ';'."""
+    tokens: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "#":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch in "{};":
+            tokens.append(ch)
+            i += 1
+        elif ch in ('"', "'"):
+            quote = ch
+            i += 1
+            buf: List[str] = []
+            while i < n and text[i] != quote:
+                if text[i] == "\\" and i + 1 < n:
+                    buf.append(text[i + 1])
+                    i += 2
+                else:
+                    buf.append(text[i])
+                    i += 1
+            if i < n:
+                i += 1
+            tokens.append("".join(buf))
+        else:
+            buf = []
+            while i < n and not text[i].isspace() and text[i] not in "{};#":
+                buf.append(text[i])
+                i += 1
+            tokens.append("".join(buf))
+    return tokens
+
+
+def check_hls_nginx_headers(nginx_conf: str, doc_name: str = "ConfigMap/nginx") -> List[str]:
+    """Enforce add_header inheritance, exact security headers, and no-4xx Cache-Control."""
+    tokens = _tokenize_nginx(nginx_conf)
+    errors: List[str] = []
+
+    stack: List[Dict[str, Any]] = [
+        {"header": "root", "add_headers": [], "returns": [], "inherit_mode": "on", "children": []}
+    ]
+    current_stmt: List[str] = []
+
+    for tok in tokens:
+        if tok == "{":
+            hdr = " ".join(current_stmt).strip()
+            current_stmt = []
+            parent = stack[-1]
+            node = {
+                "header": hdr,
+                "add_headers": [],
+                "returns": [],
+                "inherit_mode": parent["inherit_mode"],
+                "children": [],
+            }
+            parent["children"].append(node)
+            stack.append(node)
+        elif tok == "}":
+            current_stmt = []
+            if len(stack) > 1:
+                stack.pop()
+        elif tok == ";":
+            if current_stmt:
+                cmd = current_stmt[0]
+                if cmd == "add_header" and len(current_stmt) >= 3:
+                    name = current_stmt[1]
+                    val = current_stmt[2]
+                    always = len(current_stmt) >= 4 and current_stmt[-1] == "always"
+                    stack[-1]["add_headers"].append((name, val, always))
+                elif cmd == "add_header_inherit" and len(current_stmt) >= 2:
+                    stack[-1]["inherit_mode"] = current_stmt[1]
+                elif cmd == "return" and len(current_stmt) >= 2:
+                    stack[-1]["returns"].append(current_stmt[1])
+            current_stmt = []
+        else:
+            current_stmt.append(tok)
+
+    def validate_block(node: Dict[str, Any], path: str, in_server: bool) -> None:
+        hdr = node["header"]
+        is_server = hdr == "server"
+        now_in_server = in_server or is_server
+        label = f"{path} > {hdr}" if path else hdr
+
+        headers = node["add_headers"]
+        if now_in_server and (is_server or headers):
+            seen: Dict[str, List[Tuple[str, bool]]] = {}
+            for name, val, always in headers:
+                kl = name.lower()
+                seen.setdefault(kl, []).append((val, always))
+                if kl == "cache-control" and always:
+                    errors.append(
+                        f"{doc_name} [{label}]: add_header Cache-Control uses 'always' (caches 4xx/5xx responses)"
+                    )
+                if kl == "content-length" and "204" in node["returns"]:
+                    errors.append(
+                        f"{doc_name} [{label}]: sets add_header Content-Length on 204 response (RFC 9110)"
+                    )
+
+            must_declare_all = is_server or (node["inherit_mode"] != "merge")
+            if must_declare_all:
+                for req_name, req_val in HLS_REQUIRED_SECURITY_HEADERS.items():
+                    hits = seen.get(req_name, [])
+                    if not hits:
+                        errors.append(
+                            f"{doc_name} [{label}]: missing required security header '{req_name}' (dropped by add_header non-inheritance or omitted)"
+                        )
+                    elif len(hits) > 1:
+                        errors.append(
+                            f"{doc_name} [{label}]: duplicate security header '{req_name}' ({len(hits)} declarations)"
+                        )
+                    else:
+                        actual_val, actual_always = hits[0]
+                        if actual_val != req_val:
+                            errors.append(
+                                f"{doc_name} [{label}]: header '{req_name}' value '{actual_val}' != expected '{req_val}'"
+                            )
+                        if not actual_always:
+                            errors.append(
+                                f"{doc_name} [{label}]: header '{req_name}' missing 'always' flag"
+                            )
+
+        for child in node["children"]:
+            validate_block(child, label, now_in_server)
+
+    for top in stack[0]["children"]:
+        validate_block(top, "", False)
+
+    return errors
+
 
 def _as_int_port(val: Any) -> Optional[int]:
     if isinstance(val, int) and not isinstance(val, bool):
@@ -100,6 +243,9 @@ def check_manifest_contracts(
 
         if kind == "ConfigMap":
             declared_cms.add(mname)
+            nginx_tpl = (doc.get("data") or {}).get("nginx.conf.template")
+            if isinstance(nginx_tpl, str) and "server {" in nginx_tpl:
+                errors.extend(check_hls_nginx_headers(nginx_tpl, f"ConfigMap/{mname}"))
 
         if kind in WORKLOAD_KINDS:
             doc_name = f"{kind}/{mname}"

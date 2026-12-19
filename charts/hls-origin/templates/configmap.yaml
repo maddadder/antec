@@ -50,11 +50,11 @@ data:
             listen [::]:8080;
             {{- end }}
 
-            add_header X-Content-Type-Options "nosniff" always;
-            add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+            {{- include "hls-origin.securityHeaders" . | nindent 12 }}
 
             location = /healthz {
                 access_log off;
+                default_type text/plain;
                 return 200 "ok\n";
             }
 
@@ -66,15 +66,16 @@ data:
                 return 404;
             }
 
-            # Public HLS playlist (no-cache + CORS for Amethyst)
+            # Public HLS playlist (short cache + CORS for Amethyst / zap.stream)
+            # Note: nginx 1.27.3 lacks add_header_inherit merge (>= 1.29.3), so
+            # securityHeaders are explicitly re-included in every location and
+            # `if` context that declares add_header. Cache-Control omits `always`
+            # so 4xx/5xx responses are never cached.
             location = /index.m3u8 {
                 root /srv/hls;
                 if ($request_method = OPTIONS) {
-                    add_header Access-Control-Allow-Origin "*" always;
-                    add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
-                    add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type" always;
-                    add_header Access-Control-Expose-Headers "Content-Length, Content-Range" always;
-                    add_header Content-Length 0;
+                    {{- include "hls-origin.securityHeaders" . | nindent 20 }}
+                    {{- include "hls-origin.corsHeaders" . | nindent 20 }}
                     return 204;
                 }
                 limit_except GET HEAD OPTIONS {
@@ -83,22 +84,17 @@ data:
                 types {
                     application/vnd.apple.mpegurl m3u8;
                 }
-                add_header Access-Control-Allow-Origin "*" always;
-                add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
-                add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type" always;
-                add_header Access-Control-Expose-Headers "Content-Length, Content-Range" always;
-                add_header Cache-Control "public, max-age=1, s-maxage=1" always;
+                {{- include "hls-origin.securityHeaders" . | nindent 16 }}
+                {{- include "hls-origin.corsHeaders" . | nindent 16 }}
+                add_header Cache-Control "public, max-age=1, s-maxage=1";
             }
 
             # Public HLS MPEG-TS segments (immutable short cache + CORS)
             location ~ ^/seg_[0-9]+\.ts$ {
                 root /srv/hls;
                 if ($request_method = OPTIONS) {
-                    add_header Access-Control-Allow-Origin "*" always;
-                    add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
-                    add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type" always;
-                    add_header Access-Control-Expose-Headers "Content-Length, Content-Range" always;
-                    add_header Content-Length 0;
+                    {{- include "hls-origin.securityHeaders" . | nindent 20 }}
+                    {{- include "hls-origin.corsHeaders" . | nindent 20 }}
                     return 204;
                 }
                 limit_except GET HEAD OPTIONS {
@@ -107,11 +103,9 @@ data:
                 types {
                     video/mp2t ts;
                 }
-                add_header Access-Control-Allow-Origin "*" always;
-                add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS" always;
-                add_header Access-Control-Allow-Headers "Range, Origin, Accept, Content-Type" always;
-                add_header Access-Control-Expose-Headers "Content-Length, Content-Range" always;
-                add_header Cache-Control "public, max-age=60, immutable" always;
+                {{- include "hls-origin.securityHeaders" . | nindent 16 }}
+                {{- include "hls-origin.corsHeaders" . | nindent 16 }}
+                add_header Cache-Control "public, max-age=60, immutable";
             }
 
             # Authenticated bandwidth probe endpoint for BandwidthProbe

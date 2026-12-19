@@ -569,6 +569,57 @@ spec:
         self.assertEqual(k8s_gates.find_stale_sts_pods(pods_json, cutoff), ["sts-0"])
         self.assertEqual(k8s_gates.find_fast_fail_pod(pods_json, cutoff), "new-pod (CreateContainerConfigError)")
 
+    def test_hls_nginx_headers_rejects_dropped_location_if_and_404_cache_control(self):
+        bad_conf = """
+        http {
+            server {
+                listen 8080;
+                add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+                add_header X-Content-Type-Options "nosniff" always;
+                add_header Content-Security-Policy "default-src 'none'; sandbox" always;
+                add_header Referrer-Policy "no-referrer" always;
+                add_header X-Frame-Options "DENY" always;
+
+                location = /index.m3u8 {
+                    if ($request_method = OPTIONS) {
+                        add_header Access-Control-Allow-Origin "*" always;
+                        add_header Content-Length 0;
+                        return 204;
+                    }
+                    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+                    add_header X-Content-Type-Options "nosniff" always;
+                    add_header Content-Security-Policy "default-src 'none'; sandbox" always;
+                    add_header Referrer-Policy "no-referrer" always;
+                    add_header X-Frame-Options "DENY" always;
+                    add_header Cache-Control "public, max-age=1, s-maxage=1" always;
+                }
+            }
+        }
+        """
+        errs = k8s_gates.check_hls_nginx_headers(bad_conf, "ConfigMap/hls-origin-nginx-conf")
+        self.assertTrue(any("if ($request_method = OPTIONS)" in e and "x-content-type-options" in e for e in errs), errs)
+        self.assertTrue(any("Content-Length on 204" in e for e in errs), errs)
+        self.assertTrue(any("Cache-Control uses 'always'" in e for e in errs), errs)
+
+    def test_hls_nginx_headers_rejects_missing_always_and_duplicates(self):
+        bad_conf = """
+        http {
+            server {
+                listen 8080;
+                add_header Strict-Transport-Security "max-age=31536000; includeSubDomains";
+                add_header X-Content-Type-Options "nosniff" always;
+                add_header X-Content-Type-Options "nosniff" always;
+                add_header Content-Security-Policy "default-src 'none'; sandbox" always;
+                add_header Referrer-Policy "no-referrer" always;
+                add_header X-Frame-Options "SAMEORIGIN" always;
+            }
+        }
+        """
+        errs = k8s_gates.check_hls_nginx_headers(bad_conf)
+        self.assertTrue(any("missing 'always'" in e and "strict-transport-security" in e for e in errs), errs)
+        self.assertTrue(any("duplicate security header 'x-content-type-options'" in e for e in errs), errs)
+        self.assertTrue(any("x-frame-options" in e and "SAMEORIGIN" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

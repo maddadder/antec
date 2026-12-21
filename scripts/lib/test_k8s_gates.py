@@ -620,6 +620,105 @@ spec:
         self.assertTrue(any("duplicate security header 'x-content-type-options'" in e for e in errs), errs)
         self.assertTrue(any("x-frame-options" in e and "SAMEORIGIN" in e for e in errs), errs)
 
+    def test_static_web_helm_template_passes_contracts_and_sha256_roundtrip(self):
+        import hashlib
+        import subprocess
+        import tempfile
+        import yaml
+
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        chart_dir = os.path.join(repo_root, "charts", "hls-origin")
+        samples = {
+            "index.html": "<!doctype html><html><body>ok &amp; <test></body></html>\n",
+            "style.css": "body { color: #fff; }\n",
+            "app.js": "console.log('ok');\n",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            args = [
+                "helm", "template", "hls-origin", chart_dir, "-n", "default",
+                "--set", "ingest.existingSecretName=hls-origin-ingest-auth",
+                "--set", "staticWeb.enabled=true",
+            ]
+            expected_hashes = {}
+            for name, content in samples.items():
+                p = os.path.join(td, name)
+                with open(p, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(content)
+                expected_hashes[name] = hashlib.sha256(content.encode("utf-8")).hexdigest()
+                escaped = name.replace(".", "\\.")
+                args += ["--set-file", f"staticWeb.files.{escaped}={p}"]
+            res = subprocess.run(args, capture_output=True, text=True, check=True)
+            errors, _, _ = k8s_gates.check_manifest_contracts(res.stdout, "hls-origin")
+            self.assertEqual(errors, [], f"unexpected errors: {errors}")
+            docs = [d for d in yaml.safe_load_all(res.stdout) if isinstance(d, dict)]
+            dep = next(d for d in docs if d.get("kind") == "Deployment")
+            ann = dep["spec"]["template"]["metadata"]["annotations"]
+            self.assertTrue(ann.get("checksum/static"), "missing checksum/static annotation")
+            mounts = dep["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+            static_mount = next(m for m in mounts if m.get("name") == "static-web")
+            self.assertEqual(static_mount.get("mountPath"), "/srv/static")
+            self.assertTrue(static_mount.get("readOnly"))
+            self.assertNotIn("subPath", static_mount)
+            scm = next(
+                d for d in docs
+                if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "hls-origin-static-web"
+            )
+            for name, exp_hash in expected_hashes.items():
+                actual_hash = hashlib.sha256(scm["data"][name].encode("utf-8")).hexdigest()
+                self.assertEqual(actual_hash, exp_hash, f"byte mismatch for {name}")
+
+    def test_static_web_nginx_rejects_route_class_and_redirect_regressions(self):
+        bad_conf = """
+        http {
+            server {
+                listen 8080;
+                charset utf-8;
+                add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+                add_header X-Content-Type-Options "nosniff" always;
+                add_header Content-Security-Policy "default-src 'none'; script-src 'self'" always;
+                add_header Referrer-Policy "no-referrer" always;
+                add_header X-Frame-Options "DENY" always;
+
+                location = / {
+                    alias /srv/static/index.html;
+                    charset utf-8;
+                    limit_except GET HEAD {
+                        deny all;
+                    }
+                    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+                    add_header X-Content-Type-Options "nosniff" always;
+                    add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; media-src 'self' blob:; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
+                    add_header Referrer-Policy "no-referrer" always;
+                    add_header X-Frame-Options "DENY" always;
+                    add_header Cache-Control "no-cache";
+                }
+
+                location = /app.js {
+                    limit_except GET HEAD POST {
+                        deny all;
+                    }
+                    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+                    add_header X-Content-Type-Options "nosniff" always;
+                    add_header Content-Security-Policy "default-src 'none'; sandbox" always;
+                    add_header Referrer-Policy "no-referrer" always;
+                    add_header X-Frame-Options "DENY" always;
+                    add_header Cache-Control "no-cache" always;
+                }
+            }
+        }
+        """
+        errs = k8s_gates.check_hls_nginx_headers(bad_conf, "ConfigMap/hls-origin-nginx-conf")
+        self.assertTrue(any("'charset' at server scope" in e for e in errs), errs)
+        self.assertTrue(any("missing 'absolute_redirect off;'" in e for e in errs), errs)
+        self.assertTrue(any("missing 'port_in_redirect off;'" in e for e in errs), errs)
+        self.assertTrue(any("server" in e and "content-security-policy" in e for e in errs), errs)
+        self.assertTrue(any("/app.js" in e and "content-security-policy" in e for e in errs), errs)
+        self.assertTrue(any("Cache-Control uses 'always'" in e for e in errs), errs)
+        self.assertTrue(any("limit_except allows" in e and "POST" in e for e in errs), errs)
+        self.assertTrue(any("text/javascript js" in e for e in errs), errs)
+        self.assertTrue(any("charset_types text/javascript" in e for e in errs), errs)
+        self.assertTrue(any("uses 'alias' on 'location = /'" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

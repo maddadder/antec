@@ -30,6 +30,22 @@ HLS_REQUIRED_SECURITY_HEADERS: Dict[str, str] = {
     "x-frame-options": "DENY",
 }
 
+STATIC_WEB_CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; "
+    "media-src 'self' blob:; connect-src 'self'; img-src 'self' data:; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+STATIC_WEB_ROUTES: Set[str] = {
+    "location = /",
+    "location = /index.html",
+    "location = /style.css",
+    "location = /app.js",
+}
+STATIC_WEB_REQUIRED_HEADERS: Dict[str, str] = {
+    **HLS_REQUIRED_SECURITY_HEADERS,
+    "content-security-policy": STATIC_WEB_CSP,
+}
+
 
 def _tokenize_nginx(text: str) -> List[str]:
     """Tokenize nginx config into words, quoted strings, '{', '}', and ';'."""
@@ -75,7 +91,14 @@ def check_hls_nginx_headers(nginx_conf: str, doc_name: str = "ConfigMap/nginx") 
     errors: List[str] = []
 
     stack: List[Dict[str, Any]] = [
-        {"header": "root", "add_headers": [], "returns": [], "inherit_mode": "on", "children": []}
+        {
+            "header": "root",
+            "add_headers": [],
+            "returns": [],
+            "directives": [],
+            "inherit_mode": "on",
+            "children": [],
+        }
     ]
     current_stmt: List[str] = []
 
@@ -88,6 +111,7 @@ def check_hls_nginx_headers(nginx_conf: str, doc_name: str = "ConfigMap/nginx") 
                 "header": hdr,
                 "add_headers": [],
                 "returns": [],
+                "directives": [],
                 "inherit_mode": parent["inherit_mode"],
                 "children": [],
             }
@@ -100,6 +124,7 @@ def check_hls_nginx_headers(nginx_conf: str, doc_name: str = "ConfigMap/nginx") 
         elif tok == ";":
             if current_stmt:
                 cmd = current_stmt[0]
+                stack[-1]["directives"].append(list(current_stmt))
                 if cmd == "add_header" and len(current_stmt) >= 3:
                     name = current_stmt[1]
                     val = current_stmt[2]
@@ -113,14 +138,54 @@ def check_hls_nginx_headers(nginx_conf: str, doc_name: str = "ConfigMap/nginx") 
         else:
             current_stmt.append(tok)
 
+    def _has_directive(node: Dict[str, Any], name: str, value: Optional[str] = None) -> bool:
+        for d in node["directives"]:
+            if d[0] == name:
+                if value is None:
+                    return True
+                if len(d) >= 2 and d[1] == value:
+                    return True
+        return False
+
+    def _has_type_map(node: Dict[str, Any], mime: str, ext: str) -> bool:
+        for ch in node["children"]:
+            if ch["header"] == "types":
+                for d in ch["directives"]:
+                    if d[0] == mime and ext in d[1:]:
+                        return True
+        return False
+
+    def _has_charset_type(node: Dict[str, Any], mime: str) -> bool:
+        for d in node["directives"]:
+            if d[0] == "charset_types" and mime in d[1:]:
+                return True
+        return False
+
     def validate_block(node: Dict[str, Any], path: str, in_server: bool) -> None:
         hdr = node["header"]
         is_server = hdr == "server"
         now_in_server = in_server or is_server
+        is_static_loc = in_server and hdr in STATIC_WEB_ROUTES
         label = f"{path} > {hdr}" if path else hdr
 
+        if is_server:
+            if _has_directive(node, "charset"):
+                errors.append(
+                    f"{doc_name} [{label}]: sets 'charset' at server scope (mutates /healthz and HLS media Content-Type)"
+                )
+            has_static_child = any(ch["header"] in STATIC_WEB_ROUTES for ch in node["children"])
+            if has_static_child:
+                if not _has_directive(node, "absolute_redirect", "off"):
+                    errors.append(
+                        f"{doc_name} [{label}]: missing 'absolute_redirect off;' with static-web routes"
+                    )
+                if not _has_directive(node, "port_in_redirect", "off"):
+                    errors.append(
+                        f"{doc_name} [{label}]: missing 'port_in_redirect off;' with static-web routes"
+                    )
+
         headers = node["add_headers"]
-        if now_in_server and (is_server or headers):
+        if now_in_server and (is_server or headers or is_static_loc):
             seen: Dict[str, List[Tuple[str, bool]]] = {}
             for name, val, always in headers:
                 kl = name.lower()
@@ -134,9 +199,12 @@ def check_hls_nginx_headers(nginx_conf: str, doc_name: str = "ConfigMap/nginx") 
                         f"{doc_name} [{label}]: sets add_header Content-Length on 204 response (RFC 9110)"
                     )
 
-            must_declare_all = is_server or (node["inherit_mode"] != "merge")
+            required_headers = (
+                STATIC_WEB_REQUIRED_HEADERS if is_static_loc else HLS_REQUIRED_SECURITY_HEADERS
+            )
+            must_declare_all = is_server or is_static_loc or (node["inherit_mode"] != "merge")
             if must_declare_all:
-                for req_name, req_val in HLS_REQUIRED_SECURITY_HEADERS.items():
+                for req_name, req_val in required_headers.items():
                     hits = seen.get(req_name, [])
                     if not hits:
                         errors.append(
@@ -156,6 +224,52 @@ def check_hls_nginx_headers(nginx_conf: str, doc_name: str = "ConfigMap/nginx") 
                             errors.append(
                                 f"{doc_name} [{label}]: header '{req_name}' missing 'always' flag"
                             )
+
+            if is_static_loc:
+                cc_hits = seen.get("cache-control", [])
+                if len(cc_hits) != 1 or cc_hits[0][0] != "no-cache" or cc_hits[0][1]:
+                    errors.append(
+                        f"{doc_name} [{label}]: static route must declare single add_header Cache-Control \"no-cache\" without 'always'"
+                    )
+                limit_blocks = [
+                    ch["header"] for ch in node["children"] if ch["header"].startswith("limit_except ")
+                ]
+                if not limit_blocks:
+                    errors.append(
+                        f"{doc_name} [{label}]: static route missing 'limit_except GET HEAD'"
+                    )
+                else:
+                    methods = set(limit_blocks[0].split()[1:])
+                    if methods != {"GET", "HEAD"}:
+                        errors.append(
+                            f"{doc_name} [{label}]: static route limit_except allows {sorted(methods)} (expected ['GET', 'HEAD'])"
+                        )
+                if not _has_directive(node, "charset", "utf-8"):
+                    errors.append(
+                        f"{doc_name} [{label}]: static route missing 'charset utf-8;'"
+                    )
+                if hdr == "location = /" and _has_directive(node, "alias"):
+                    errors.append(
+                        f"{doc_name} [{label}]: uses 'alias' on 'location = /' (triggers nginx 500 via index module; use root + rewrite ^ /index.html break;)"
+                    )
+                if hdr == "location = /app.js":
+                    if not _has_type_map(node, "text/javascript", "js"):
+                        errors.append(
+                            f"{doc_name} [{label}]: missing 'types {{ text/javascript js; }}'"
+                        )
+                    if not _has_charset_type(node, "text/javascript"):
+                        errors.append(
+                            f"{doc_name} [{label}]: missing 'charset_types text/javascript;'"
+                        )
+                if hdr == "location = /style.css":
+                    if not _has_type_map(node, "text/css", "css"):
+                        errors.append(
+                            f"{doc_name} [{label}]: missing 'types {{ text/css css; }}'"
+                        )
+                    if not _has_charset_type(node, "text/css"):
+                        errors.append(
+                            f"{doc_name} [{label}]: missing 'charset_types text/css;'"
+                        )
 
         for child in node["children"]:
             validate_block(child, label, now_in_server)

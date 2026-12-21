@@ -20,7 +20,16 @@ ok()   { PASS=$((PASS + 1)); echo "[PASS] $1" | redact_output; }
 fail() { FAIL=$((FAIL + 1)); echo "[FAIL] $1" | redact_output; }
 
 if [[ "${1:-}" == "--external" ]]; then
-  HOST="${2:-${EDGE_PUBLIC_HOST:-}}"
+  WITH_STATIC_WEB="${CHECK_STATIC_WEB:-0}"
+  HOST="${EDGE_PUBLIC_HOST:-}"
+  shift
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --with-static-web) WITH_STATIC_WEB=1 ;;
+      *) [[ -z "$HOST" ]] && HOST="$1" ;;
+    esac
+    shift
+  done
   if [[ -z "$HOST" ]] && command -v kubectl >/dev/null 2>&1; then
     HOST="$(kubectl get ingress hls-origin -n default -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || true)"
   fi
@@ -259,6 +268,90 @@ if [[ "${1:-}" == "--external" ]]; then
       ok "External HLS security header matrix passed (13 route/method checks, count==1, no 4xx Cache-Control)"
     else
       fail "External HLS security header matrix failed:${HDR_ERRS}"
+    fi
+
+    if [[ "${WITH_STATIC_WEB}" == "1" ]]; then
+      STATIC_CSP="default-src 'none'; script-src 'self'; style-src 'self'; media-src 'self' blob:; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+      STATIC_ERRS=""
+      check_static_route() {
+        local method="$1" path="$2" exp_code="$3" exp_ct="$4" exp_cc="$5" exp_sha="${6:-}"
+        local hfile="$TMP/static_hdr.txt" bfile="$TMP/static_body.bin"
+        local -a margs=(-sS --max-redirs 0 --connect-timeout 5 --max-time 10 -D "$hfile" -o "$bfile" -w '%{http_code}')
+        if [[ "$method" == "HEAD" ]]; then
+          margs+=(-I)
+        else
+          margs+=(-X "$method")
+        fi
+        set +e
+        local code
+        code="$(curl "${margs[@]}" ${RESOLVE_ARGS[@]+"${RESOLVE_ARGS[@]}"} "https://$HOST$path" 2>/dev/null)"
+        local rc=$?
+        set -e
+        if [[ "$rc" -ne 0 || "$code" != "$exp_code" ]]; then
+          STATIC_ERRS="${STATIC_ERRS} ${method}:${path}(got=${code:-000},exp=${exp_code})"
+          return
+        fi
+        local hdr_spec hname hval cnt actual
+        for hdr_spec in \
+          'strict-transport-security|max-age=31536000; includeSubDomains' \
+          'x-content-type-options|nosniff' \
+          "content-security-policy|${STATIC_CSP}" \
+          'referrer-policy|no-referrer' \
+          'x-frame-options|DENY'; do
+          hname="${hdr_spec%%|*}"
+          hval="${hdr_spec#*|}"
+          cnt="$(awk -F: -v k="$hname" 'tolower($1)==k{c++} END{print c+0}' "$hfile")"
+          if [[ "$cnt" -ne 1 ]]; then
+            STATIC_ERRS="${STATIC_ERRS} ${method}:${path}(${hname}:count=${cnt})"
+            continue
+          fi
+          actual="$(awk -F: -v k="$hname" 'tolower($1)==k{sub(/^[^:]*:[[:space:]]*/,""); sub(/\r$/,""); print}' "$hfile")"
+          if [[ "$actual" != "$hval" ]]; then
+            STATIC_ERRS="${STATIC_ERRS} ${method}:${path}(${hname}:mismatch)"
+          fi
+        done
+        local cc_cnt cc_val
+        cc_cnt="$(awk -F: 'tolower($1)=="cache-control"{c++} END{print c+0}' "$hfile")"
+        if [[ "$exp_cc" == "yes" ]]; then
+          cc_val="$(awk -F: 'tolower($1)=="cache-control"{sub(/^[^:]*:[[:space:]]*/,""); sub(/\r$/,""); print}' "$hfile")"
+          if [[ "$cc_cnt" -ne 1 || "$cc_val" != "no-cache" ]]; then
+            STATIC_ERRS="${STATIC_ERRS} ${method}:${path}(cc:${cc_cnt}:${cc_val:-none})"
+          fi
+        elif [[ "$cc_cnt" -ne 0 ]]; then
+          STATIC_ERRS="${STATIC_ERRS} ${method}:${path}(cc:unexpected=${cc_cnt})"
+        fi
+        if [[ -n "$exp_ct" ]]; then
+          local ct_val
+          ct_val="$(awk -F: 'tolower($1)=="content-type"{sub(/^[^:]*:[[:space:]]*/,""); sub(/\r$/,""); print}' "$hfile")"
+          if [[ "$ct_val" != "$exp_ct" ]]; then
+            STATIC_ERRS="${STATIC_ERRS} ${method}:${path}(ct=${ct_val:-none},exp=${exp_ct})"
+          fi
+        fi
+        if [[ -n "$exp_sha" && "$method" == "GET" && "$code" == "200" ]]; then
+          local got_sha
+          got_sha="$(sha256sum "$bfile" | awk '{print $1}')"
+          if [[ "$got_sha" != "$exp_sha" ]]; then
+            STATIC_ERRS="${STATIC_ERRS} ${method}:${path}(sha256_mismatch)"
+          fi
+        fi
+      }
+      check_static_route GET  "/"           200 "text/html; charset=utf-8"       yes "${STATIC_SHA256_INDEX:-}"
+      check_static_route HEAD "/"           200 "text/html; charset=utf-8"       yes
+      check_static_route PUT  "/"           403 ""                               no
+      check_static_route POST "/"           403 ""                               no
+      check_static_route GET  "/index.html" 200 "text/html; charset=utf-8"       yes "${STATIC_SHA256_INDEX:-}"
+      check_static_route HEAD "/index.html" 200 "text/html; charset=utf-8"       yes
+      check_static_route GET  "/style.css"  200 "text/css; charset=utf-8"        yes "${STATIC_SHA256_CSS:-}"
+      check_static_route HEAD "/style.css"  200 "text/css; charset=utf-8"        yes
+      check_static_route GET  "/app.js"     200 "text/javascript; charset=utf-8" yes "${STATIC_SHA256_JS:-}"
+      check_static_route HEAD "/app.js"     200 "text/javascript; charset=utf-8" yes
+      check_static_route PUT  "/app.js"     403 ""                               no
+      check_static_route POST "/app.js"     403 ""                               no
+      if [[ -z "$STATIC_ERRS" ]]; then
+        ok "External static-web matrix passed (12 route/method checks, count==1, MIME/charset, no 4xx Cache-Control)"
+      else
+        fail "External static-web matrix failed:${STATIC_ERRS}"
+      fi
     fi
   else
     fail "External HLS playlist fetch failed (curl_rc=${M3U8_RC} http=${M3U8_CODE} ssl_verify=${M3U8_SSL})"
